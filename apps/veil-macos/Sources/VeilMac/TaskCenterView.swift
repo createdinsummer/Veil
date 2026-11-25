@@ -13,7 +13,7 @@ enum VeilWindowID {
 /// 为传输快照提供视图复用的进度判断和显示值；这些计算不修改任务状态。
 extension TransferProgress {
     /// 是否为按文件数量展示的普通文件导入 / 导出任务。
-    var isFileTransfer: Bool { operation == "import" || operation == "export" }
+    var isFileTransfer: Bool { operationKind?.isFileTransfer == true }
 
     /// 优先按普通传输的已完成 / 已发现文件数计算，否则按字节数；无有效分母返回 nil，上限为 1。
     /// 扫描中总数可增长，比例可能下降；达到 1 也不表示提交收尾已成功。
@@ -179,17 +179,17 @@ private struct TaskSummaryCard: View {
         if progress.cancelRequested { return "正在停止任务…" }
         if progress.isFileTransfer {
             if !progress.scanComplete { return "正在扫描文件，总数会继续增加" }
-            if progress.phase == "verifying" { return "正在核对文件" }
-            if progress.phase == "finalizing" { return "正在保存结果" }
-            return progress.operation == "import" ? "已统计全部文件，正在导入" : "已统计全部文件，正在导出"
+            if progress.phaseKind == .verifying { return "正在核对文件" }
+            if progress.phaseKind == .finalizing { return "正在保存结果" }
+            return progress.operationKind == .importFile ? "已统计全部文件，正在导入" : "已统计全部文件，正在导出"
         }
-        return switch progress.phase {
-        case "snapshot": "正在创建快照"
-        case "packing": "正在打包"
-        case "unpacking": "正在解包"
-        case "verifying": "正在核对"
-        case "processing": "正在处理"
-        case "finalizing": "正在完成"
+        return switch progress.phaseKind {
+        case .snapshot: "正在创建快照"
+        case .packing: "正在打包"
+        case .unpacking: "正在解包"
+        case .verifying: "正在核对"
+        case .processing: "正在处理"
+        case .finalizing: "正在完成"
         default: "正在准备任务…"
         }
     }
@@ -215,7 +215,7 @@ private struct TaskSummaryCard: View {
         // 每项是一个队列计数的展示片段；没有对应计数时不追加，最后合并成单行。
         var items: [String] = []
         if progress.waitingFiles > 0 { items.append("待处理：\(progress.waitingFiles) 个") }
-        if progress.operation == "import", progress.pendingFiles > 0 {
+        if progress.operationKind == .importFile, progress.pendingFiles > 0 {
             items.append("已加密，待提交：\(progress.pendingFiles) 个")
         }
         return items.isEmpty ? nil : items.joined(separator: " · ")
@@ -223,16 +223,17 @@ private struct TaskSummaryCard: View {
 
     /// 依据阶段白名单和取消请求标记启用按钮；这是界面策略，不保证服务收到请求时仍处于可中断阶段。
     private var canCancel: Bool {
-        guard let progress, !progress.cancelRequested else { return false }
-        return ["preparing", "processing", "verifying", "snapshot", "packing", "unpacking"].contains(progress.phase)
+        guard let progress, !progress.cancelRequested, let phase = progress.phaseKind else { return false }
+        // UI 策略比服务端更保守：finalizing 虽属进行中，但已接近提交，不再展示取消入口。
+        return phase.isActive && phase != .finalizing
     }
 
     /// 按任务种类、阶段和取消状态生成按钮文字。
     private var cancelText: String {
         if progress?.cancelRequested == true { return "正在中止…" }
         guard canCancel else { return progress == nil ? "正在准备…" : "正在完成…" }
-        if progress?.operation == "export" || progress?.operation == "export_package" { return "中止导出" }
-        if progress?.operation == "import" || progress?.operation == "import_package" { return "中止导入" }
+        if progress?.operationKind?.isExportDirection == true { return "中止导出" }
+        if progress?.operationKind?.isImportDirection == true { return "中止导入" }
         return "中止任务"
     }
 
@@ -240,7 +241,7 @@ private struct TaskSummaryCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Image(systemName: progress?.operation.hasPrefix("export") == true ? "arrow.up.doc" : "arrow.down.doc")
+                Image(systemName: progress?.operationKind?.isExportDirection == true ? "arrow.up.doc" : "arrow.down.doc")
                     .foregroundStyle(VeilTheme.accent)
                 Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
                 Spacer()

@@ -186,7 +186,7 @@ final class AppStore: ObservableObject {
     /// 是否有操作正在进行。
     var isBusy: Bool { pendingOperations > 0 }
     /// 浏览是否可用：空闲时可用；导入进行中也允许浏览（边导边看）。
-    var canBrowse: Bool { !isBusy || transferProgress?.operation == "import" }
+    var canBrowse: Bool { !isBusy || transferProgress?.operationKind == .importFile }
     /// 当前生效空间：优先选中项，其次默认空间，最后第一个空间；无空间时为 nil。
     var activeSpace: Space? { spaces.first { $0.id == selectedSpaceID } ?? spaces.first { $0.isDefault } ?? spaces.first }
     /// 当前视图应展示的条目（按浏览方式/目录/分类/搜索/隐藏规则过滤）。
@@ -293,11 +293,11 @@ final class AppStore: ObservableObject {
     }
 
     /// 为一次长传输建立标题、轮询状态并在失败时生成诊断。
-    /// 入参：title（String）为展示标题；operation（String）为过滤方向；work（async throws -> T）为真正传输。
+    /// 入参：title（String）为展示标题；operation（TransferOperation）为过滤方向；work（async throws -> T）为真正传输。
     /// 返回值：T为work结果。
     /// 异常：失败设置lastTransferError；未观察到cancelRequested且描述不含“已中止”才写诊断，随后经AppLog.recorded抛出。
     /// 注意事项：每250ms轮询非固定响应上限；导入刷新节流至少2秒，并满足新增512项或已隔10秒。进度赋值/标题清理未统一查generation；defer取消轮询不取消work或撤销文件。
-    private func withTransferProgress<T>(_ title: String, operation: String, work: () async throws -> T) async throws -> T {
+    private func withTransferProgress<T>(_ title: String, operation: TransferOperation, work: () async throws -> T) async throws -> T {
         transferTitle = title
         transferProgress = nil
         lastTransferError = nil
@@ -307,8 +307,8 @@ final class AppStore: ObservableObject {
             var lastRefreshedCompleted: UInt64 = 0
             var lastContainerRefresh = Date.distantPast
             while !Task.isCancelled {
-                if let progress = client.transferProgress(), progress.operation == operation,
-                   ["preparing", "processing", "verifying", "snapshot", "packing", "unpacking", "finalizing"].contains(progress.phase) {
+                if let progress = client.transferProgress(), progress.operationKind == operation,
+                   progress.phaseKind?.isActive == true {
                     transferProgress = progress
                     // 任务仍在推进：顺延免密缓存，避免长任务结束后密码已过期。
                     extendUnlockCacheForActiveTransfer()
@@ -318,7 +318,7 @@ final class AppStore: ObservableObject {
                         && progress.completedFiles - lastRefreshedCompleted >= 512
                     let maximumDelayReached = now.timeIntervalSince(lastContainerRefresh) >= 10
                     let minimumDelayElapsed = now.timeIntervalSince(lastContainerRefresh) >= 2
-                    if operation == "import", progress.completedFiles > lastRefreshedCompleted,
+                    if operation == .importFile, progress.completedFiles > lastRefreshedCompleted,
                        minimumDelayElapsed, (enoughProgress || maximumDelayReached) {
                         lastContainerRefresh = now
                         let ticket = generation
@@ -618,12 +618,12 @@ final class AppStore: ObservableObject {
             switch form {
             case .create(let space): request = NativeRequest(operation: "create_container", space: space, name: name, password: password)
             case .open(let path, _): request = NativeRequest(operation: "open_container", password: password, path: path)
-            case .importPackage(let path, let space): request = NativeRequest(operation: "import_package", space: space, password: password, path: path)
+            case .importPackage(let path, let space): request = NativeRequest(operation: TransferOperation.importPackage.rawValue, space: space, password: password, path: path)
             }
             let view: ContainerSnapshot
             if case .importPackage = form {
                 // 导入备份可能耗时较长：包一层传输进度展示。
-                view = try await self.withTransferProgress("正在导入容器", operation: "import_package") {
+                view = try await self.withTransferProgress("正在导入容器", operation: .importPackage) {
                     try await self.client.json(request)
                 }
             } else {
@@ -993,7 +993,7 @@ final class AppStore: ObservableObject {
             // 并行启动冲突轮询任务；导入结束时取消并清掉未完成的裁决弹窗。
             let conflicts = Task { @MainActor in await self.pollImportConflicts(ticket: ticket) }
             defer { conflicts.cancel(); self.completeImportReview(nil) }
-            try await self.withTransferProgress("正在导入文件", operation: "import") {
+            try await self.withTransferProgress("正在导入文件", operation: .importFile) {
                 do {
                     let view: ContainerSnapshot = try await self.client.json(NativeRequest(operation: "stream_import_files", sources: urls.map(\.path), directory: destination))
                     guard ticket == self.generation else { return }
@@ -1007,7 +1007,7 @@ final class AppStore: ObservableObject {
                     if ticket == self.generation,
                        let refreshed: ContainerSnapshot = try? await self.client.json(NativeRequest(operation: "refresh")), ticket == self.generation { self.container = refreshed }
                     // 用户主动中止：给出温和提示，不算错误。
-                    if ticket == self.generation, let progress, progress.phase == "cancelled" {
+                    if ticket == self.generation, let progress, progress.phaseKind == .cancelled {
                         self.notice = "导入已中止，已完成 \(progress.completedFiles) 个文件（其中跳过 \(progress.skippedFiles) 个）"
                         return
                     }
@@ -1541,12 +1541,12 @@ final class AppStore: ObservableObject {
             let conflicts = Task { @MainActor in await self.pollImportConflicts(ticket: ticket, exporting: true) }
             defer { conflicts.cancel(); self.completeImportReview(nil) }
             do {
-                try await self.withTransferProgress("正在导出文件", operation: "export") {
+                try await self.withTransferProgress("正在导出文件", operation: .exportFile) {
                     try await self.client.execute(NativeRequest(operation: "stream_export_files", names: names, destination: url.path))
                 }
             } catch {
                 // 用户主动中止：提示已保留已导出的文件，不算错误。
-                if ticket == self.generation, self.client.transferProgress()?.phase == "cancelled" {
+                if ticket == self.generation, self.client.transferProgress()?.phaseKind == .cancelled {
                     self.notice = "导出已中止，已导出的文件已保留"
                     return
                 }
@@ -1572,7 +1572,7 @@ final class AppStore: ObservableObject {
         }
         pendingOperations += 1
         defer { pendingOperations -= 1 }
-        try await withTransferProgress("正在导出文件", operation: "export") {
+        try await withTransferProgress("正在导出文件", operation: .exportFile) {
             let unstable = try await client.exportWithStatus(name: file.name, destination: url.path)
             if unstable { notice = "文件已导出；内容正在写入，结果可能发生变化" }
         }
@@ -1594,8 +1594,8 @@ final class AppStore: ObservableObject {
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
         await perform { ticket in
-            try await self.withTransferProgress("正在导出加密备份", operation: "export_package") {
-                try await self.client.execute(NativeRequest(operation: "export_package", destination: url.path))
+            try await self.withTransferProgress("正在导出加密备份", operation: .exportPackage) {
+                try await self.client.execute(NativeRequest(operation: TransferOperation.exportPackage.rawValue, destination: url.path))
                 if ticket == self.generation { self.notice = "加密备份已导出" }
             }
         }

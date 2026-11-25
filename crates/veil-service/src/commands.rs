@@ -504,7 +504,7 @@ mod tests {
             (2, 2, 1)
         );
         assert_eq!(snapshots.first().unwrap().total_files, 0);
-        assert_eq!(snapshots.last().unwrap().phase, "completed");
+        assert_eq!(snapshots.last().unwrap().phase, veil_core::protocol::Phase::Completed);
         assert!(snapshots.last().unwrap().scan_complete);
         assert!(
             manager

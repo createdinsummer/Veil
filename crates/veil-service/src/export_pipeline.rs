@@ -800,7 +800,7 @@ pub(crate) fn run(
     let directories = crate::directory_cache::DirectoryCache::default();
     let shared = Shared::default();
     let workers = progress::worker_count(32);
-    progress::stage("processing", Some(0));
+    progress::stage(veil_core::protocol::Phase::Processing, Some(0));
     progress::set_parallel_workers(workers);
     let logging_context = veil_core::logging::capture_context();
     // 当前线程持有发布端；作用域线程分别负责扫描、冲突检查和并行解密，并共享停止信号。

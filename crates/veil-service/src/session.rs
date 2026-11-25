@@ -33,6 +33,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use veil_core::metadata::{MetaData, generate_veil_id};
+use veil_core::protocol::{Operation, Phase};
 use zeroize::Zeroizing;
 
 /// 接收来自命令行、桌面端或移动端的业务请求。
@@ -192,6 +193,7 @@ impl Drop for ImportGuard {
 /// 这是所有客户端的统一请求协议：每个变体对应一个业务动作，参数即业务入参。
 /// 带 password 的请求在 execute 入口会把密码登记为敏感信息（日志脱敏），
 /// 创建/打开成功时密码复制到会话内存，后台任务还可持快照；不写入明文本机应用库。
+#[derive(strum::IntoStaticStr)]
 pub enum ServiceRequest<'a> {
     /// 查询某执行身份（进程/线程/任务）的存活状态；用于锁回收时确认持有者是否结束。
     CheckExecution {
@@ -529,66 +531,10 @@ impl ServiceRequest<'_> {
     /// 入参：self（&ServiceRequest）为任意请求变体。
     /// 返回值：&'static str，与请求变体对应的固定名称。
     /// 异常：无错误返回。
-    /// 注意事项：不格式化密码、路径或业务载荷；这只是操作标签，不表示请求已经成功。
+    /// 注意事项：映射由 IntoStaticStr 派生宏在编译期按变体名自动生成，新增变体无需维护；
+    /// 不格式化密码、路径或业务载荷；这只是操作标签，不表示请求已经成功。
     fn log_operation(&self) -> &'static str {
-        match self {
-            Self::CheckExecution { .. } => "CheckExecution",
-            Self::CreateContainer { .. } => "CreateContainer",
-            Self::OpenContainer { .. } => "OpenContainer",
-            Self::RefreshContainer => "RefreshContainer",
-            Self::LockContainer => "LockContainer",
-            Self::ListSpaces => "ListSpaces",
-            Self::ListRecents => "ListRecents",
-            Self::GetUserSetting { .. } => "GetUserSetting",
-            Self::SetUserSetting { .. } => "SetUserSetting",
-            Self::GetSystemSetting { .. } => "GetSystemSetting",
-            Self::RenameSpace { .. } => "RenameSpace",
-            Self::SetDefaultSpace { .. } => "SetDefaultSpace",
-            Self::DeleteSpace { .. } => "DeleteSpace",
-            Self::DeleteSpaceRecord { .. } => "DeleteSpaceRecord",
-            Self::DeleteContainer { .. } => "DeleteContainer",
-            Self::UnregisterContainer { .. } => "UnregisterContainer",
-            Self::MoveContainer { .. } => "MoveContainer",
-            Self::CreateSpace { .. } => "CreateSpace",
-            Self::CreateInSpace { .. } => "CreateInSpace",
-            Self::ImportSessionFiles { .. } => "ImportSessionFiles",
-            Self::StreamSessionImport { .. } => "StreamSessionImport",
-            Self::CreateSessionDirectory { .. } => "CreateSessionDirectory",
-            Self::PollSessionImportConflicts => "PollSessionImportConflicts",
-            Self::ResolveSessionImportConflicts { .. } => "ResolveSessionImportConflicts",
-            Self::PreviewSessionFile { .. } => "PreviewSessionFile",
-            Self::ExportSessionFile { .. } => "ExportSessionFile",
-            Self::StreamSessionExport { .. } => "StreamSessionExport",
-            Self::PollSessionExportConflicts => "PollSessionExportConflicts",
-            Self::ResolveSessionExportConflicts { .. } => "ResolveSessionExportConflicts",
-            Self::ExportSessionPackage { .. } => "ExportSessionPackage",
-            Self::ImportPackageInSpace { .. } => "ImportPackageInSpace",
-            Self::RemoveSessionPath { .. } => "RemoveSessionPath",
-            Self::OperateContainer { .. } => "OperateContainer",
-            Self::PrepareContainer { .. } => "PrepareContainer",
-            Self::OperatePrepared { .. } => "OperatePrepared",
-            Self::PrepareImport { .. } => "PrepareImport",
-            Self::CommitImport { .. } => "CommitImport",
-            Self::PrepareContainerPack { .. } => "PrepareContainerPack",
-            Self::CommitContainerPack { .. } => "CommitContainerPack",
-            Self::ResolveContainer { .. } => "ResolveContainer",
-            Self::ReadConfigSummary => "ReadConfigSummary",
-            Self::RegisterContainer { .. } => "RegisterContainer",
-            Self::ConfigPath => "ConfigPath",
-            Self::GuessMime { .. } => "GuessMime",
-            Self::EffectiveHintLevel { .. } => "EffectiveHintLevel",
-            Self::ShouldShowHint { .. } => "ShouldShowHint",
-            Self::SetHintLevel { .. } => "SetHintLevel",
-            Self::PrepareLink { .. } => "PrepareLink",
-            Self::CommitLink { .. } => "CommitLink",
-            Self::CollectImport { .. } => "CollectImport",
-            Self::PreparePack { .. } => "PreparePack",
-            Self::ValidateNewPassword { .. } => "ValidateNewPassword",
-            Self::PrepareCreate { .. } => "PrepareCreate",
-            Self::CommitCreate { .. } => "CommitCreate",
-            Self::PrepareUnpack { .. } => "PrepareUnpack",
-            Self::CommitUnpack { .. } => "CommitUnpack",
-        }
+        self.into()
     }
 }
 
@@ -1123,8 +1069,18 @@ impl VeilService {
     pub fn execute(&self, request: ServiceRequest<'_>) -> Result<ServiceResponse, ServiceError> {
         let _request = veil_core::logging::request_scope();
         let _secrets = veil_core::logging::sensitive_scope(&[]);
+        Self::remember_sensitive_fields(&request);
+        self.execute_with_diagnostics(request)
+    }
+
+    /// 把请求携带的密码字段登记为日志敏感值，输出时替换为占位符。
+    /// 入参：request（&ServiceRequest）为尚未消费的请求。
+    /// 返回值：无；只写线程本地脱敏登记簿。
+    /// 异常：无Result，登记簿操作不失败。
+    /// 注意事项：须在日志作用域建立后、任何可能记录该请求的日志之前调用。
+    fn remember_sensitive_fields(request: &ServiceRequest<'_>) {
         // 逐变体登记密码为敏感值：日志输出时会被替换成占位符。
-        match &request {
+        match request {
             ServiceRequest::CreateContainer { password, .. } => {
                 veil_core::logging::remember_sensitive(password)
             }
@@ -1160,49 +1116,88 @@ impl VeilService {
             }
             _ => {}
         }
-        // 记录开始时间用于耗时日志；is_transfer 标记传输类请求（失败日志要带进度）。
+    }
+
+    /// 执行请求并附加失败诊断：计时、传输进度上下文与结构化失败日志。
+    /// 入参：request（ServiceRequest）按值消费，借用字段须在同步调用期间有效。
+    /// 返回值：成功返回ServiceResponse，失败原样返回ServiceError。
+    /// 异常：业务错误由execute_inner传播；部分底层panic不捕获。
+    /// 注意事项：log_operation与传输分类须在request移入execute_inner前完成。
+    fn execute_with_diagnostics(
+        &self,
+        request: ServiceRequest<'_>,
+    ) -> Result<ServiceResponse, ServiceError> {
+        // 记录开始时间用于耗时日志。
         let started = std::time::Instant::now();
-        let is_transfer = matches!(
-            &request,
-            ServiceRequest::ImportSessionFiles { .. }
-                | ServiceRequest::StreamSessionImport { .. }
-                | ServiceRequest::StreamSessionExport { .. }
-                | ServiceRequest::ExportSessionFile { .. }
-                | ServiceRequest::ExportSessionPackage { .. }
-                | ServiceRequest::ImportPackageInSpace { .. }
-        );
         let operation = request.log_operation();
+        let is_transfer = Self::is_transfer_request(&request);
+        // 执行业务逻辑并获取结果。
         let result = self.execute_inner(request);
         // 失败且达到日志级别阈值时记录结构化失败日志。
         if let Err(error) = &result {
-            if let Some(level) = error.log_level(operation) {
-                use veil_core::logging::{self, Field};
-                // 基础上下文：耗时与结果标记。
-                let mut context = vec![
-                    ("elapsed_ms", Field::Duration(started.elapsed())),
-                    ("outcome", Field::Label("failed")),
-                ];
-                // 传输类请求附加进度上下文，便于定位失败阶段。
-                if is_transfer {
-                    let progress = self.transfer_progress();
-                    context.extend([
-                        ("phase", Field::Label(progress.phase)),
-                        ("completed_files", Field::Count(progress.completed_files)),
-                        ("total_files", Field::Count(progress.total_files)),
-                        ("parallel_workers", Field::Count(progress.parallel_workers)),
-                    ]);
-                }
-                logging::failure(
-                    level,
-                    "service",
-                    operation,
-                    error.log_code(),
-                    error,
-                    &context,
-                );
-            }
+            self.record_failure(operation, is_transfer, started, error);
         }
         result
+    }
+
+    /// 判断请求是否为传输类（导入/导出），失败日志需附带进度上下文。
+    /// 入参：request（&ServiceRequest）为被分类的请求。
+    /// 返回值：true为传输类请求。
+    /// 异常：无。
+    /// 注意事项：分类由transfer_operation派生，与进度槽共用同一份变体集合。
+    fn is_transfer_request(request: &ServiceRequest<'_>) -> bool {
+        Self::transfer_operation(request).is_some()
+    }
+
+    /// 传输分类的单一来源：把传输类请求映射为进度槽操作词汇，非传输请求返回None。
+    /// 入参：request（&ServiceRequest）为被分类的请求。
+    /// 返回值：Some(protocol::Operation)为传输类；None为非传输类。
+    /// 异常：无。
+    /// 注意事项：新增传输类功能只需维护这一份match；失败日志与进度槽自动保持同一口径。
+    fn transfer_operation(request: &ServiceRequest<'_>) -> Option<Operation> {
+        match request {
+            ServiceRequest::ImportSessionFiles { .. }
+            | ServiceRequest::StreamSessionImport { .. } => Some(Operation::Import),
+            ServiceRequest::ExportSessionFile { .. }
+            | ServiceRequest::StreamSessionExport { .. } => Some(Operation::Export),
+            ServiceRequest::ImportPackageInSpace { .. } => Some(Operation::ImportPackage),
+            ServiceRequest::ExportSessionPackage { .. } => Some(Operation::ExportPackage),
+            _ => None,
+        }
+    }
+
+    /// 失败且达到日志级别阈值时记录结构化失败日志，传输类附进度快照。
+    /// 入参：operation为请求操作名；is_transfer为传输类标记；started为执行起点；error为失败错误。
+    /// 返回值：无。
+    /// 异常：日志写入失败不反馈。
+    /// 注意事项：进度快照只代表共享槽状态，不含本请求全部细节。
+    fn record_failure(
+        &self,
+        operation: &'static str,
+        is_transfer: bool,
+        started: std::time::Instant,
+        error: &ServiceError,
+    ) {
+        let Some(level) = error.log_level(operation) else {
+            return;
+        };
+        use veil_core::logging::{self, Field};
+        // 基础上下文：耗时与结果标记。
+        let mut context = vec![
+            ("elapsed_ms", Field::Duration(started.elapsed())),
+            ("outcome", Field::Label("failed")),
+        ];
+        // 传输类请求附加进度上下文，便于定位失败阶段。
+        if is_transfer {
+            let progress = self.transfer_progress();
+            context.extend([
+                ("phase", Field::Label(progress.phase.into())),
+                ("completed_files", Field::Count(progress.completed_files)),
+                ("total_files", Field::Count(progress.total_files)),
+                ("parallel_workers", Field::Count(progress.parallel_workers)),
+            ]);
+        }
+        logging::failure(level, "service", operation, error.log_code(), error, &context);
     }
 
     /// 为请求建立去重与可选进度作用域，再登记执行身份并分派业务。
@@ -1219,16 +1214,8 @@ impl VeilService {
             }
             _ => None,
         };
-        // 传输类请求的操作名（进度槽位标识）。
-        let operation = match &request {
-            ServiceRequest::ImportSessionFiles { .. }
-            | ServiceRequest::StreamSessionImport { .. } => Some("import"),
-            ServiceRequest::ExportSessionFile { .. }
-            | ServiceRequest::StreamSessionExport { .. } => Some("export"),
-            ServiceRequest::ImportPackageInSpace { .. } => Some("import_package"),
-            ServiceRequest::ExportSessionPackage { .. } => Some("export_package"),
-            _ => None,
-        };
+        // 传输类请求的操作名（进度槽位标识），与失败日志共用transfer_operation单一分类。
+        let operation = Self::transfer_operation(&request);
         // 只在开始前串行占用共享进度槽：已有传输在跑时不覆盖它的进度，本次请求静默执行。
         // 这里不能像以前那样把 self.2 一直持有到传输结束，否则导入期间预览/打开文件会一直排队。
         let _progress = match operation {
@@ -1250,7 +1237,7 @@ impl VeilService {
         // 传输结束收尾：取消类错误标记 cancelled，否则标记成功/失败。
         if _progress.is_some() {
             if matches!(&result, Err(ServiceError::ImportCancelled { .. }))
-                || (matches!(operation, Some("import" | "export"))
+                || (operation.is_some_and(Operation::is_cancellable)
                     && matches!(
                         &result,
                         Err(ServiceError::Core(veil_core::error::VeilError::Cancelled))
@@ -1274,31 +1261,19 @@ impl VeilService {
     }
 
     /// 短时串行检查并尝试占用客户端共享进度槽。
-    /// 入参：operation（&'static str）为固定传输类型标签。
-    /// 返回值：已识别传输操作处于指定活动阶段时返回None；否则Some(Scope)开始新进度并绑定当前线程。
+    /// 入参：operation（Operation）为协议词汇中的传输操作类型。
+    /// 返回值：已有传输处于活动阶段时返回None；否则Some(Scope)开始新进度并绑定当前线程。
     /// 异常：串行Mutex中毒返回StateUnavailable。
     /// 注意事项：串行锁仅保护检查/占用，不持到传输结束；None不拒绝业务、不提供独立取消令牌，也不能保证各流程不再显式attach同一个Progress。
     fn begin_transfer_progress(
         &self,
-        operation: &'static str,
+        operation: Operation,
     ) -> Result<Option<veil_core::progress::Scope>, ServiceError> {
         // 串行检查 + 登记：两个传输同时开始时只有第一个能拿到进度槽。
         let _serial = self.2.lock().map_err(|_| ServiceError::StateUnavailable)?;
         let snapshot = self.1.snapshot();
-        // 活动阶段集合：只有这些阶段内的传输才算「正在运行」。
-        let active = matches!(
-            snapshot.operation,
-            "import" | "export" | "export_package" | "import_package"
-        ) && matches!(
-            snapshot.phase,
-            "preparing"
-                | "processing"
-                | "verifying"
-                | "snapshot"
-                | "packing"
-                | "unpacking"
-                | "finalizing"
-        );
+        // 「正在运行」判定集中在 protocol 词汇：传输类操作且处于活动阶段。
+        let active = snapshot.operation.is_transfer() && snapshot.phase.is_active();
         if active {
             return Ok(None);
         }
@@ -2558,6 +2533,28 @@ fn file_kind(name: &str) -> (&'static str, Option<&'static str>) {
 mod tests {
     use super::*;
 
+    #[test]
+    /// 验证派生的日志标签与变体名一致：无字段、带字段、带密码字段的变体都只输出名称。
+    /// 入参：无；由 Rust 测试运行器调用，场景数据在测试体内准备。
+    /// 返回值：无；正常执行至末尾表示本场景通过。
+    /// 异常：断言失败 panic 使测试失败，不作为生产错误返回。
+    /// 注意事项：标签映射由 IntoStaticStr 编译期生成，本测试防止派生行为意外变化。
+    fn log_operation_labels_match_variant_names() {
+        assert_eq!(ServiceRequest::ListSpaces.log_operation(), "ListSpaces");
+        assert_eq!(
+            ServiceRequest::GuessMime { path: "a/b.txt" }.log_operation(),
+            "GuessMime"
+        );
+        assert_eq!(
+            ServiceRequest::OpenContainer {
+                path: "/tmp/veil".into(),
+                password: "secret".into(),
+            }
+            .log_operation(),
+            "OpenContainer"
+        );
+    }
+
     /// 为交互导出测试启动请求线程，使测试主线程能轮询/决定冲突。
     /// 入参：app（&VeilService）为共享服务；names（`Vec<String>`）为内部选择；destination（&Path）为外部目标。
     /// 返回值：`JoinHandle<Result<ServiceResponse, ServiceError>>`，等待后取得最终请求结果。
@@ -2654,7 +2651,7 @@ mod tests {
             (150, 150, 150, 0)
         );
         assert!(p.scan_complete);
-        assert_eq!(p.phase, "completed");
+        assert_eq!(p.phase, Phase::Completed);
     }
     #[test]
     /// 验证导出遇到冲突时等待用户选择，并在等待期间继续处理不冲突文件、复用目录锁。
@@ -2757,7 +2754,7 @@ mod tests {
         }
         assert!(app.cancel_transfer());
         assert!(await_export_end(&app, task).is_err());
-        assert_eq!(app.transfer_progress().phase, "cancelled");
+        assert_eq!(app.transfer_progress().phase, Phase::Cancelled);
         assert_eq!(std::fs::read(output.join("album/same")).unwrap(), b"keep");
         assert_eq!(
             std::fs::read(output.join("album/clear")).unwrap(),
@@ -3223,7 +3220,7 @@ mod tests {
             let threshold = if scenario == "count" { 2 } else { 100 };
             let start = std::time::Instant::now();
             let task = std::thread::spawn(move || {
-                let _scope = worker.1.begin("import");
+                let _scope = worker.1.begin(Operation::Import);
                 worker.import_sources_with_interval(
                     sources,
                     String::new(),
@@ -3314,7 +3311,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             let progress = veil_core::progress::Progress::default();
-            let _scope = progress.begin("import");
+            let _scope = progress.begin(Operation::Import);
             veil_core::progress::start(None);
             veil_core::progress::set_file_count(files.len());
             let (sender, receiver) = veil_core::queue::BoundedQueue::new(2).split();
@@ -3758,7 +3755,7 @@ mod tests {
             })
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while app.transfer_progress().phase != "preparing" && !task.is_finished() {
+        while app.transfer_progress().phase != Phase::Preparing && !task.is_finished() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -3775,7 +3772,7 @@ mod tests {
         ));
         refresh.join().unwrap();
         assert_eq!(refreshed.ok(), Some(true));
-        assert_eq!(app.transfer_progress().phase, "cancelled");
+        assert_eq!(app.transfer_progress().phase, Phase::Cancelled);
         drop(external);
     }
 
@@ -3851,7 +3848,7 @@ mod tests {
                 progress.completed_files,
                 progress.total_files
             ),
-            ("completed", 12, 12)
+            (Phase::Completed, 12, 12)
         );
         assert_eq!(
             (progress.processed_bytes, progress.total_bytes),
@@ -3915,7 +3912,7 @@ mod tests {
             _ => panic!("预期中止导入"),
         };
         assert!(completed > 0 && completed < 24);
-        assert_eq!(app.transfer_progress().phase, "cancelled");
+        assert_eq!(app.transfer_progress().phase, Phase::Cancelled);
         assert_eq!(
             manager.read_meta("password").unwrap().files.len(),
             completed as usize
@@ -3944,7 +3941,7 @@ mod tests {
         let source = root.path().join("file.txt");
         std::fs::write(&source, b"data").unwrap();
         let progress = veil_core::progress::Progress::default();
-        let _scope = progress.begin("import");
+        let _scope = progress.begin(Operation::Import);
         veil_core::progress::start(Some(8));
         veil_core::progress::set_file_count(2);
         veil_core::progress::begin_file("file.txt");
@@ -3960,7 +3957,7 @@ mod tests {
                 .count(),
             0
         );
-        assert_eq!(progress.snapshot().phase, "processing");
+        assert_eq!(progress.snapshot().phase, Phase::Processing);
         veil_core::progress::file_done(false);
         veil_core::progress::begin_file("next.txt");
         manager
@@ -3969,9 +3966,9 @@ mod tests {
                 "password",
             )
             .unwrap();
-        assert_eq!(progress.snapshot().phase, "processing");
+        assert_eq!(progress.snapshot().phase, Phase::Processing);
         veil_core::progress::finalizing();
-        assert_eq!(progress.snapshot().phase, "finalizing");
+        assert_eq!(progress.snapshot().phase, Phase::Finalizing);
     }
 
     #[test]
@@ -4119,7 +4116,7 @@ mod tests {
                 progress.skipped_files,
                 progress.total_files
             ),
-            ("completed", 3, completed + 1, 3)
+            (Phase::Completed, 3, completed + 1, 3)
         );
         assert_eq!(
             manager
@@ -4146,8 +4143,8 @@ mod tests {
             .is_err()
         );
         let progress = app.transfer_progress();
-        assert_eq!(progress.operation, "import");
-        assert_eq!(progress.phase, "failed");
+        assert_eq!(progress.operation, Operation::Import);
+        assert_eq!(progress.phase, Phase::Failed);
     }
 
     /// 在测试断言中取出容器视图响应，简化创建/刷新调用。

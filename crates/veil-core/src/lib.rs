@@ -59,6 +59,8 @@ pub mod metadata;
 pub mod mime;
 /// 进度上报：任务进度跟踪与回调。
 pub mod progress;
+/// 跨层协议词汇表：阶段/操作类型的唯一命名定义与固有判定。
+pub mod protocol;
 /// 执行任务队列：任务调度与并发消费。
 pub mod queue;
 /// 临时文件生命周期：暂存文件的创建与清理。

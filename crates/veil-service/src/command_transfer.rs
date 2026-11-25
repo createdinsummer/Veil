@@ -23,6 +23,7 @@ use crate::{
 };
 use std::{path::Path, sync::Arc, time::Duration};
 use veil_core::progress::{Progress, Snapshot};
+use veil_core::protocol::Operation;
 
 /// 一次流式导入/导出的最终统计结果，供调用方（CLI/桌面端）展示。
 pub struct TransferResult {
@@ -53,14 +54,14 @@ impl Drop for CancelOnUnwind<'_> {
     }
 }
 /// 功能：在同步命令调用中协调后台传输、用户冲突选择和进度报告，等真实工作退出后返回结果。
-/// 入参：operation: &'static str 为 import/export 操作标识；progress: &Progress 为共享进度；control: &`Arc<ConflictQueue<W>>` 为冲突调度状态；
+/// 入参：operation: Operation 为协议词汇中的 import/export 操作类型；progress: &Progress 为共享进度；control: &`Arc<ConflictQueue<W>>` 为冲突调度状态；
 /// work: FnOnce()->`Result<R,ServiceError>` + Send 为后台一次性工作；decide: FnMut(&ImportConflict)->`Result<ImportDecision,VeilError>` 在调用线程逐项作 Skip/Overwrite/Error 决策；report: FnMut(Snapshot) 在调用线程接收状态副本。
 /// 返回值：Ok(R) 为后台业务结果；用户决定失败时等待正常 join 后优先返回该原因。
 /// 异常：工作线程 panic 映射为 WorkError 并优先于决策失败；work 的业务错误原样返回；decide/report 的 panic 不在此捕获，线程创建失败也可能 panic。
 /// 注意事项：scoped thread 不超出函数作用域，决策或报告异常展开时守卫请求取消但仍须等工作结束；取消不能强停阻塞 I/O。
 /// 轮询轮间睡 50 毫秒，回调和调度还可能耗时，非严格响应上限；进度标记 cancelled 只依据是否已受理取消，不证明所有历史输出已撤回。
 fn drive<W: Send, R: Send>(
-    operation: &'static str,
+    operation: Operation,
     progress: &Progress,
     control: &Arc<ConflictQueue<W>>,
     work: impl FnOnce() -> Result<R, ServiceError> + Send,
@@ -218,7 +219,7 @@ impl ContainerHandle {
         options.cancellation = Some(progress.cancellation_flag());
         let manager = self.manager().with_lock_options(options);
         let result = drive(
-            "import",
+            Operation::Import,
             &progress,
             &control,
             || {
@@ -288,7 +289,7 @@ impl ContainerHandle {
         options.cancellation = Some(progress.cancellation_flag());
         let manager = self.manager().with_lock_options(options);
         drive(
-            "export",
+            Operation::Export,
             &progress,
             &control,
             || {

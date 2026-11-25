@@ -170,9 +170,9 @@ enum ClientError: LocalizedError {
 
 /// 传输进度快照：服务端周期性发布的导入/导出/打包进度，界面用它渲染进度条与文案。
 struct TransferProgress: Decodable, Sendable {
-    /// 当前传输方向："import"（导入）、"export"（导出）或打包/导入容器等。
+    /// 当前传输方向的线缆字符串；类型化词汇见 TransferOperation（operationKind）。
     let operation: String
-    /// 传输阶段："preparing/processing/verifying/snapshot/packing/unpacking/finalizing/cancelled" 等。
+    /// 传输阶段的线缆字符串；类型化词汇见 TransferPhase（phaseKind）。
     let phase: String
     /// 已处理的字节数（打包类任务按字节计进度）。
     let processedBytes: UInt64

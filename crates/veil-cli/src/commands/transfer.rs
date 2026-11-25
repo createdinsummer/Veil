@@ -17,7 +17,7 @@ pub(super) fn progress(snapshot: Snapshot) {
         return;
     }
     // 按操作类型显示「导出」或「导入」，其余操作统一归为导入。
-    let operation = if snapshot.operation == "export" {
+    let operation = if snapshot.operation == veil_core::protocol::Operation::Export {
         "导出"
     } else {
         "导入"
@@ -43,7 +43,7 @@ pub(super) fn progress(snapshot: Snapshot) {
         }
     );
     // 终态阶段（完成/失败/取消）换行，避免后续输出与进度行混在同一行。
-    if matches!(snapshot.phase, "completed" | "failed" | "cancelled") {
+    if snapshot.phase.is_terminal() {
         eprintln!();
     }
     // 立即刷新，保证进度行及时可见；写入失败不影响流水线结果。

@@ -78,7 +78,10 @@ fn package_worker() {
         let progress = service.transfer_progress();
         assert_eq!(
             (progress.operation, progress.phase),
-            ("export_package", "completed")
+            (
+                veil_core::protocol::Operation::ExportPackage,
+                veil_core::protocol::Phase::Completed
+            )
         );
         assert!(
             progress
@@ -125,7 +128,10 @@ fn package_worker() {
         let progress = service.transfer_progress();
         assert_eq!(
             (progress.operation, progress.phase),
-            ("import_package", "completed")
+            (
+                veil_core::protocol::Operation::ImportPackage,
+                veil_core::protocol::Phase::Completed
+            )
         );
         assert_eq!(
             (progress.processed_bytes, progress.total_bytes),

@@ -249,7 +249,9 @@ pub fn request_id() -> Option<String> {
 /// 异常：不返回 Result，线程局部存储访问或 RefCell 借用冲突可能 panic。
 /// 注意事项：编号用于诊断关联，不是安全令牌；时间基点不是精确进程启动时刻，也不承诺跨所有进程历史绝无碰撞。
 pub fn request_scope() -> RequestScope {
+    // 静态变量初始化：请求号生成器和首次生成请求号的时间。
     static NEXT: AtomicU64 = AtomicU64::new(1);
+    // 静态变量初始化：首次生成请求号的时间。
     static INSTANCE: OnceLock<i64> = OnceLock::new();
     let id = request_id().unwrap_or_else(|| {
         // 用 PID、首次生成编号的时间和递增序号减少关联号冲突；不把它当作随机安全令牌或永久全局身份。

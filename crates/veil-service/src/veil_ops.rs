@@ -2577,7 +2577,7 @@ mod cancellation_tests {
         fs::write(&uncommitted, b"unfinished").unwrap();
         fs::write(&committed, b"finished").unwrap();
         let progress = veil_core::progress::Progress::default();
-        let _scope = progress.begin("import");
+        let _scope = progress.begin(veil_core::protocol::Operation::Import);
         veil_core::progress::start(Some(1));
         assert!(progress.request_cancel());
         drop(CancelledFiles {

@@ -19,6 +19,7 @@
 //! 核心清单：Snapshot/Progress 保存与共享展示状态，Scope/Attachment 管理线程绑定；
 //! start/stage 与文件计数函数推进展示，request_cancel/check_cancelled 协调请求和检查点，copy 系列包装字节流。
 //! 依赖：Serde 输出客户端快照，线程局部存储找到当前任务，Mutex/原子量协调共享状态，标准 Read/Write 处理流；不提交业务数据库。
+use crate::protocol::{Operation, Phase};
 use serde::Serialize;
 use std::{
     cell::RefCell,
@@ -34,10 +35,10 @@ use std::{
 /// 的是独立副本；复制期间需要短暂持有快照锁，可能与工作线程互相等待。
 #[derive(Clone, Default, Serialize)]
 pub struct Snapshot {
-    /// 当前操作类型（如 "import"、"export"），决定取消等策略是否适用。
-    pub operation: &'static str,
-    /// 当前阶段（preparing/processing/verifying/finalizing/completed/failed/cancelled）。
-    pub phase: &'static str,
+    /// 当前操作类型（词汇见 protocol::Operation），决定取消等策略是否适用。
+    pub operation: Operation,
+    /// 当前阶段（词汇与判定见 protocol::Phase）。
+    pub phase: Phase,
     /// 本阶段已处理的字节数。
     pub processed_bytes: u64,
     /// 本阶段总字节数；None 表示未知（扫描未完成前允许持续增长）。
@@ -133,22 +134,13 @@ impl Drop for Scope {
     /// 入参：self: &mut Scope，持有活动 Progress 及上一个线程绑定。
     /// 返回值：无；已知中间阶段改为 failed，其他阶段保持原值，再释放快照锁并恢复 CURRENT。
     /// 异常：快照锁中毒时恢复状态；TLS 或 RefCell 借用冲突可能 panic，不返回 Result。
-    /// 注意事项：只按阶段字符串判断，不查询数据库结果；不释放业务租约或删除文件，已标记 completed/cancelled 的任务不会再次改为失败。
+    /// 注意事项：只按阶段判定（Phase::is_active），不查询数据库结果；不释放业务租约或删除文件，已标记 completed/cancelled 的任务不会再次改为失败。
     fn drop(&mut self) {
         // 收尾前先读一次快照：任务是否在正常结束前就离开了作用域。
         let mut snapshot = self.active.0.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(
-            snapshot.phase,
-            "preparing"
-                | "processing"
-                | "verifying"
-                | "snapshot"
-                | "packing"
-                | "unpacking"
-                | "finalizing"
-        ) {
+        if snapshot.phase.is_active() {
             // 处于中间阶段就离开作用域 = 未走 finish 流程（异常/提前退出），标记失败。
-            snapshot.phase = "failed";
+            snapshot.phase = Phase::Failed;
         }
         // 先释放快照锁，再恢复线程绑定，避免锁与线程局部状态交叉。
         drop(snapshot);
@@ -181,21 +173,21 @@ impl Progress {
     ///
     /// 功能：重置取消标志、把快照初始化为 preparing 阶段，并接管当前线程绑定。
     ///
-    /// 入参：`operation` 是任务类型（如 "import"），写入快照供策略判断。
+    /// 入参：`operation` 是任务类型（protocol::Operation 词汇），写入快照供策略判断。
     ///
     /// 返回值：作用域守卫；离开作用域会自动收尾（见 [`Scope`]）。
     ///
     /// 注意事项：同一线程上嵌套任务时，内层结束会恢复外层绑定。
     /// 异常：不返回 Result；线程局部存储借用冲突可能 panic。
-    /// 注意事项：operation: &'static str 允许任何静态字符串，但 request_cancel 只认可 import/export；
+    /// 注意事项：操作词汇由类型约束，request_cancel 只认可其中可取消的类型（Operation::is_cancellable）；
     /// 同一 Progress 被并发 begin 会重置共享任务状态，调用方应避免复用仍活动的任务句柄。
-    pub fn begin(&self, operation: &'static str) -> Scope {
+    pub fn begin(&self, operation: Operation) -> Scope {
         // 新任务开始：清除上一任务的取消标志（Release 保证后续更新可见）。
         self.1.store(false, Ordering::Release);
         // 快照整体重置，只保留操作类型与 preparing 阶段。
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Snapshot {
             operation,
-            phase: "preparing",
+            phase: Phase::Preparing,
             ..Snapshot::default()
         };
         Scope {
@@ -211,7 +203,7 @@ impl Progress {
     /// 注意事项：这里只更新展示状态，不等待工作线程、提交数据库或释放其他资源。
     pub fn finish(&self, success: bool) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).phase =
-            if success { "completed" } else { "failed" };
+            if success { Phase::Completed } else { Phase::Failed };
     }
     /// 只接受仍可安全中止的文件导入或文件导出任务。
     ///
@@ -228,10 +220,8 @@ impl Progress {
     /// 注意事项：接受后设置快照 cancel_requested 和原子标志；重复请求仍可能返回 true，不表示工作已停止。
     pub fn request_cancel(&self) -> bool {
         let mut snapshot = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        // 只允许导入/导出，且阶段仍在最终提交之前。
-        if !matches!(snapshot.operation, "import" | "export")
-            || !matches!(snapshot.phase, "preparing" | "processing" | "verifying")
-        {
+        // 只允许类型上可取消的操作，且阶段仍在最终提交之前（判定集中在 protocol 词汇）。
+        if !snapshot.operation.is_cancellable() || !snapshot.phase.is_cancellable() {
             return false;
         }
         // 快照里记录"已请求取消"（UI 可见），并置位原子标志（工作线程检查）。
@@ -253,7 +243,7 @@ impl Progress {
     /// 异常：锁中毒时恢复状态，不返回错误。
     /// 注意事项：不主动终止线程、不清理文件，也不设置取消标志；应由业务确认已经停止后调用。
     pub fn finish_cancelled(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).phase = "cancelled";
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).phase = Phase::Cancelled;
     }
 }
 /// 在当前线程绑定的任务上执行一次快照更新；未绑定任务时静默忽略。
@@ -280,7 +270,7 @@ fn update(f: impl FnOnce(&mut Snapshot)) {
 pub fn start(total: Option<u64>) {
     update(|p| {
         p.total_bytes = total;
-        p.phase = "processing";
+        p.phase = Phase::Processing;
     });
 }
 /// 切换到独立阶段；百分比仅表示当前阶段的字节处理进度。
@@ -291,9 +281,9 @@ pub fn start(total: Option<u64>) {
 /// 入参：`phase` 是新阶段名；`total` 是该阶段总字节数。
 /// 返回值：无；阶段名与总量更新，并清零字节数及部分文件调度计数。
 /// 异常：不返回错误，沿用 update 约束。
-/// 注意事项：phase: &'static str 是静态阶段名；total: `Option<u64>` 是本阶段总量；
+/// 注意事项：phase: Phase 是协议词汇中的阶段；total: `Option<u64>` 是本阶段总量；
 /// scan_complete、checked_files、waiting_files 和取消标记不会在此清零，不能当作整任务重新初始化。
-pub fn stage(phase: &'static str, total: Option<u64>) {
+pub fn stage(phase: Phase, total: Option<u64>) {
     update(|p| {
         p.phase = phase;
         p.total_bytes = total;
@@ -535,7 +525,7 @@ pub fn set_parallel_workers(count: usize) {
 /// 注意事项：未绑定任务时无操作；统计只用于展示，不代替数据库或队列中的实际业务状态。并行任务会覆盖同一 current_file，表示最后更新者，不是所有活动文件列表。
 pub fn begin_file(name: &str) {
     update(|p| {
-        p.phase = "processing";
+        p.phase = Phase::Processing;
         p.current_file = Some(name.to_owned());
     });
 }
@@ -578,7 +568,7 @@ pub fn file_dequeued() {
 /// 异常：不返回 Result；快照锁中毒按可恢复处理，计数的普通加法仍受整数边界约束。
 /// 注意事项：未绑定任务时无操作；统计只用于展示，不代替数据库或队列中的实际业务状态。
 pub fn verifying() {
-    update(|p| p.phase = "verifying");
+    update(|p| p.phase = Phase::Verifying);
 }
 /// 累加已处理字节数（饱和加法，溢出时停在最大值）。
 /// 入参：bytes: u64 为本次实际处理的新增字节数，不是累计总数。
@@ -615,7 +605,7 @@ pub fn check_cancelled() -> crate::error::Result<()> {
 /// 异常：不返回 Result；快照锁中毒按可恢复处理，计数的普通加法仍受整数边界约束。
 /// 注意事项：未绑定任务时无操作；统计只用于展示，不代替数据库或队列中的实际业务状态。不会撤销先前已经接受的取消标记，调用方仍应遵守提交前检查顺序。
 pub fn finalizing() {
-    update(|p| p.phase = "finalizing");
+    update(|p| p.phase = Phase::Finalizing);
 }
 
 #[cfg(test)]
@@ -630,7 +620,7 @@ mod tests {
     /// 注意事项：本方法仅验证注释所述场景；涉及的环境和资源按测试体中的方式初始化与清理。
     fn discovery_increases_totals_without_resetting_completed_progress() {
         let progress = Progress::default();
-        let _scope = progress.begin("import");
+        let _scope = progress.begin(Operation::Import);
         start(Some(0));
         discovered_file(10);
         file_done(false);
@@ -666,14 +656,14 @@ mod tests {
         let progress = Progress::default();
         assert!(!progress.request_cancel());
         {
-            let _scope = progress.begin("export");
+            let _scope = progress.begin(Operation::Export);
             start(Some(1));
             assert!(progress.request_cancel());
             finalizing();
             assert!(!progress.request_cancel());
         }
         {
-            let _scope = progress.begin("import");
+            let _scope = progress.begin(Operation::Import);
             start(Some(1));
             finalizing();
             assert!(!progress.request_cancel());
@@ -716,7 +706,7 @@ mod tests {
             }
         }
         let progress = Progress::default();
-        let _scope = progress.begin("import");
+        let _scope = progress.begin(Operation::Import);
         start(Some(2 * 1024 * 1024));
         let mut reader = std::io::Cursor::new(vec![1; 2 * 1024 * 1024]);
         let mut writer = StopWriter {
@@ -740,7 +730,7 @@ mod tests {
         let (ready, observe) = std::sync::mpsc::channel();
         let (resume, wait) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
-            let _scope = worker.begin("import");
+            let _scope = worker.begin(Operation::Import);
             start(Some(10));
             advance(4);
             ready.send(()).unwrap();
@@ -757,14 +747,14 @@ mod tests {
                 snapshot.processed_bytes,
                 snapshot.total_bytes
             ),
-            ("processing", 4, Some(10))
+            (Phase::Processing, 4, Some(10))
         );
         resume.send(()).unwrap();
         thread.join().unwrap();
         let snapshot = progress.snapshot();
         assert_eq!(
             (snapshot.phase, snapshot.processed_bytes),
-            ("completed", 10)
+            (Phase::Completed, 10)
         );
     }
 }

@@ -349,7 +349,7 @@ impl VeilUnpacker {
         let mut file = File::open(&self.path)?;
         let header = read_header(&mut file)?;
         // 进入 unpacking 阶段，总量=整个包大小；已读过头部+快照计入进度。
-        crate::progress::stage("unpacking", Some(file.metadata()?.len()));
+        crate::progress::stage(crate::protocol::Phase::Unpacking, Some(file.metadata()?.len()));
         crate::progress::advance(u64::from(header.header_size) + u64::from(header.metadata_size));
         // 第一次 read_encrypted_metadata 已把游标推到快照末尾；
         // 重新打开后 seek 跳过头部+快照，对齐到第一条密文记录。

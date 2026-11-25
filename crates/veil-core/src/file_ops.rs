@@ -1020,7 +1020,7 @@ mod tests {
             }
         }
         let progress = crate::progress::Progress::default();
-        let _scope = progress.begin("import");
+        let _scope = progress.begin(crate::protocol::Operation::Import);
         crate::progress::start(Some((CHUNK_SIZE * 2) as u64));
         // 输入两块明文；写入器会在第一块密文落盘后触发取消
         let mut input = std::io::Cursor::new(vec![7; CHUNK_SIZE * 2]);
@@ -1058,14 +1058,14 @@ mod tests {
         let progress = crate::progress::Progress::default();
         {
             // 加密场景：进度应推进到全部明文大小
-            let _scope = progress.begin("import");
+            let _scope = progress.begin(crate::protocol::Operation::Import);
             crate::progress::start(Some(size as u64));
             encrypt_file_streaming(&input, &encrypted, &[1; 32], &[2; 12]).unwrap();
             assert_eq!(progress.snapshot().processed_bytes, size as u64);
         }
         {
             // 解密场景：进度同样以明文为口径
-            let _scope = progress.begin("export");
+            let _scope = progress.begin(crate::protocol::Operation::Export);
             crate::progress::start(Some(size as u64));
             decrypt_file_streaming(&encrypted, &output, &[1; 32], &[2; 12], size as u64).unwrap();
             assert_eq!(progress.snapshot().processed_bytes, size as u64);

@@ -227,13 +227,13 @@ struct TransferProgressView: View {
     /// 把内部阶段码翻译为用户能理解的当前处理环节。
     private var stage: String {
         if progress?.cancelRequested == true { return "正在中止" }
-        return switch progress?.phase {
-        case "snapshot": "正在创建快照"
-        case "packing": "正在打包"
-        case "unpacking": "正在解包"
-        case "verifying": "正在核对"
-        case "processing": "正在处理"
-        case "finalizing": "正在完成"
+        return switch progress?.phaseKind {
+        case .snapshot: "正在创建快照"
+        case .packing: "正在打包"
+        case .unpacking: "正在解包"
+        case .verifying: "正在核对"
+        case .processing: "正在处理"
+        case .finalizing: "正在完成"
         default: "正在准备"
         }
     }
@@ -244,7 +244,7 @@ struct TransferProgressView: View {
             HStack {
                 Text(title).fontWeight(.semibold)
                 Spacer()
-                if let progress, ["import", "export"].contains(progress.operation), progress.totalFiles > 0 {
+                if let progress, progress.operationKind?.isFileTransfer == true, progress.totalFiles > 0 {
                     Text("\(Int(min(1, Double(progress.completedFiles) / Double(progress.totalFiles)) * 100))%")
                         .monospacedDigit().foregroundStyle(VeilTheme.secondary)
                 } else if let progress, let total = progress.totalBytes, total > 0 {
@@ -253,7 +253,7 @@ struct TransferProgressView: View {
                 }
             }
             // 普通传输优先按文件数计算，扫描中分母仍会增长；其他任务使用字节数，均截断上限为 100%。
-            if let progress, ["import", "export"].contains(progress.operation), progress.totalFiles > 0 {
+            if let progress, progress.operationKind?.isFileTransfer == true, progress.totalFiles > 0 {
                 ProgressView(value: min(1, Double(progress.completedFiles) / Double(progress.totalFiles)))
                 Text(progress.scanComplete ? "文件遍历完成" : "正在发现文件，总数持续增加")
                     .foregroundStyle(VeilTheme.secondary)
@@ -264,12 +264,12 @@ struct TransferProgressView: View {
                     .foregroundStyle(VeilTheme.secondary)
             } else {
                 ProgressView().controlSize(.small)
-                Text(["import", "export"].contains(progress?.operation ?? "") ? "正在发现文件…" : "\(stage)…").foregroundStyle(VeilTheme.secondary)
+                Text(progress?.operationKind?.isFileTransfer == true ? "正在发现文件…" : "\(stage)…").foregroundStyle(VeilTheme.secondary)
             }
             if let progress, progress.totalFiles > 0 {
-                Text("已完成 \(progress.completedFiles) / \(progress.totalFiles) 个文件" + (progress.phase == "verifying" ? " · 正在核对" : ""))
+                Text("已完成 \(progress.completedFiles) / \(progress.totalFiles) 个文件" + (progress.phaseKind == .verifying ? " · 正在核对" : ""))
                     .foregroundStyle(VeilTheme.secondary)
-                if progress.operation == "import", progress.pendingFiles > 0 {
+                if progress.operationKind == .importFile, progress.pendingFiles > 0 {
                     Text("已加密，等待提交：\(progress.pendingFiles) 个文件").foregroundStyle(VeilTheme.secondary)
                 }
                 if progress.parallelWorkers > 1 {
@@ -280,7 +280,7 @@ struct TransferProgressView: View {
             }
             // 这里只对普通导入/导出且阶段在白名单内显示取消；按钮文案固定为“中止导入”，动作仍取消当前传输。
             // cancelRequested 只是已发出请求，不能据此断言工作线程已经停止或已完成文件被回滚。
-            if let progress, ["import", "export"].contains(progress.operation), ["preparing", "processing", "verifying"].contains(progress.phase) {
+            if let progress, progress.operationKind?.isFileTransfer == true, progress.phaseKind?.isCancellable == true {
                 Button(progress.cancelRequested ? "正在中止…" : "中止导入") { store.cancelTransfer() }
                     .buttonStyle(VeilButtonStyle()).disabled(progress.cancelRequested)
             }

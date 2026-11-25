@@ -24,10 +24,10 @@ use std::path::Path;
 /// 注意事项：不读内容或解密，扩展名可被随意修改，不能用于安全判断或保证预览器支持；输入本来是 &str，接口不接受原始非 UTF-8 路径。
 pub fn guess_mime(path: &str) -> Option<String> {
     // 取最后扩展名并做 ASCII 小写化；无扩展名时提前 None。to_str 分支保留通用路径接口形式，输入已由 &str 保证 UTF-8。
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())?
-        .to_ascii_lowercase();
+    let ext = Path::new(path) // 获取路径对象
+        .extension()// 获取扩展名
+        .and_then(|e| e.to_str())? // 转换为字符串
+        .to_ascii_lowercase(); // 转换为小写
 
     // 静态映射表：只覆盖常见类型，未知扩展名一律返回 None（不猜测）。
     let mime = match ext.as_str() {

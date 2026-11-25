@@ -643,7 +643,7 @@ mod exclusive_publish_tests {
         let target = root.path().join("target");
         fs::write(&source, b"payload").unwrap();
         let progress = crate::progress::Progress::default();
-        let _scope = progress.begin("import");
+        let _scope = progress.begin(crate::protocol::Operation::Import);
         crate::progress::start(Some(7));
         assert!(progress.request_cancel());
         let error = copy_staged_file(&source, &target).unwrap_err();

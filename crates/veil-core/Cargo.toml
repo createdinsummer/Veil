@@ -41,6 +41,8 @@ regex = "1.12"
 tempfile = "3.8"
 # 为错误枚举生成错误说明和来源链实现。
 thiserror = "2.0.18"
+# 协议词汇派生：Phase/Operation 的线缆字符串由编译期宏生成（仅宏，无运行时依赖）。
+strum = { version = "0.27", default-features = false, features = ["derive"] }
 # 主动擦除指定拥有型内存，不会自动清除所有借用、复制或系统缓存。
 zeroize = "1.9.0"
 

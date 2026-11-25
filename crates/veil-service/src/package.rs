@@ -107,7 +107,7 @@ impl VeilUnpacker {
             .files
             .iter()
             .try_fold(0u64, |total, file| total.checked_add(file.size));
-        veil_core::progress::stage("verifying", total);
+        veil_core::progress::stage(veil_core::protocol::Phase::Verifying, total);
         // 逐文件验证：身份存在、密钥存在，再把密文整体解密进黑洞（sink）
         // 以触发全部块的认证校验；明文只短暂存在于分块缓冲区中，不保存成磁盘文件或整文件副本。
         for f in &metadata.files {
@@ -250,7 +250,7 @@ impl VeilPacker {
                     .len(),
             )
         });
-        veil_core::progress::stage("packing", total);
+        veil_core::progress::stage(veil_core::protocol::Phase::Packing, total);
         // 先写数据库快照段，再逐个流式追加密文段。
         let mut writer = VeilPackageWriter::new(&self.output_path, &database)?;
         for f in &metadata.files {

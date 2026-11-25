@@ -58,11 +58,11 @@ enum TransferDiagnostics {
     }()
 
     /// 为一次传输失败生成可保存和分享的脱敏摘要。
-    /// - Parameters: error: Error 失败原因，仅在内存匹配锁竞争关键词；operation: String 服务动作键；progress: TransferProgress? 当时快照，nil 时计数为零、扫描状态 false、阶段未知。
+    /// - Parameters: error: Error 失败原因，仅在内存匹配锁竞争关键词；operation: TransferOperation 协议词汇中的传输操作；progress: TransferProgress? 当时快照，nil 时计数为零、扫描状态 false、阶段未知。
     /// - Returns: TransferDiagnosticRecord，含新 UUID、当前时间、应用系统版本、白名单动作和阶段及进度计数。
     /// - Throws: 不抛出异常。
     /// - 注意事项: 错误分类是文本启发式判断，可能误判；不保存原文，调用方提供的进度不代表失败瞬间的原子快照。
-    static func makeRecord(error: Error, operation: String, progress: TransferProgress?) -> TransferDiagnosticRecord {
+    static func makeRecord(error: Error, operation: TransferOperation, progress: TransferProgress?) -> TransferDiagnosticRecord {
         // 原始错误只在内存中用于关键字分类，不作为记录字段保存；关键字匹配不是 SQLite 错误码校验。
         let description = error.localizedDescription.lowercased()
         let isDatabaseLocked = description.contains("database is locked")
@@ -83,7 +83,7 @@ enum TransferDiagnostics {
             appBuild: bundle.infoDictionary?["CFBundleVersion"] as? String ?? "unknown",
             operatingSystem: ProcessInfo.processInfo.operatingSystemVersionString,
             operation: operationLabel(operation),
-            phase: phaseLabel(progress?.phase),
+            phase: phaseLabel(progress?.phaseKind),
             failureCode: failureCode,
             summary: summary,
             completedFiles: progress?.completedFiles ?? 0,
@@ -186,37 +186,36 @@ enum TransferDiagnostics {
         return try encoder.encode(record)
     }
 
-    /// 把服务动作键限制为可公开展示的业务类别。
-    /// - Parameters: operation: String 动作键，识别 import、export、import_package、export_package。
-    /// - Returns: String，已知键对应中文标签，其他输入统一为“文件传输任务”。
+    /// 把传输操作词汇映射为可公开展示的业务类别。
+    /// - Parameters: operation: TransferOperation 协议词汇中的传输操作。
+    /// - Returns: String，各操作对应的中文标签。
     /// - Throws: 不抛出异常。
-    /// - 注意事项: 不回显未知输入，避免动作字段夹带路径或用户文本。
-    private static func operationLabel(_ operation: String) -> String {
+    /// - 注意事项: 入参已是类型化词汇，不存在未知输入夹带路径或用户文本的可能。
+    private static func operationLabel(_ operation: TransferOperation) -> String {
         switch operation {
-        case "import": "导入文件"
-        case "export": "导出文件"
-        case "import_package": "导入容器"
-        case "export_package": "导出容器"
-        default: "文件传输任务"
+        case .importFile: "导入文件"
+        case .exportFile: "导出文件"
+        case .importPackage: "导入容器"
+        case .exportPackage: "导出容器"
         }
     }
 
-    /// 把传输阶段键限制为支持人员可读的固定标签。
-    /// - Parameters: phase: String? 服务阶段；支持 preparing、processing、verifying、snapshot、packing、unpacking、finalizing、cancelled。
-    /// - Returns: String，对应中文阶段；nil 或未知键返回“未知”。
+    /// 把传输阶段词汇映射为支持人员可读的固定标签。
+    /// - Parameters: phase: TransferPhase? 类型化阶段；nil 表示快照缺失或阶段未知。
+    /// - Returns: String，对应中文阶段；nil、完成或失败阶段返回“未知”（诊断只记录失败过程，终态无展示意义）。
     /// - Throws: 不抛出异常。
     /// - 注意事项: 标签用于诊断展示，不据此控制任务执行或推断任务必然成功。
-    private static func phaseLabel(_ phase: String?) -> String {
+    private static func phaseLabel(_ phase: TransferPhase?) -> String {
         switch phase {
-        case "preparing": "准备中"
-        case "processing": "处理中"
-        case "verifying": "核对中"
-        case "snapshot": "创建快照"
-        case "packing": "打包中"
-        case "unpacking": "解包中"
-        case "finalizing": "收尾中"
-        case "cancelled": "已取消"
-        default: "未知"
+        case .preparing: "准备中"
+        case .processing: "处理中"
+        case .verifying: "核对中"
+        case .snapshot: "创建快照"
+        case .packing: "打包中"
+        case .unpacking: "解包中"
+        case .finalizing: "收尾中"
+        case .cancelled: "已取消"
+        case .completed, .failed, nil: "未知"
         }
     }
 }

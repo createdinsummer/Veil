@@ -254,7 +254,7 @@ import ImageIO
             switch form {
             case .create(let space): request = NativeRequest(operation: "create_container", space: space, name: name, password: password)
             case .open(let path, _): request = NativeRequest(operation: "open_container", password: password, path: path)
-            case .importPackage(let path, let space): request = NativeRequest(operation: "import_package", space: space, password: password, path: path)
+            case .importPackage(let path, let space): request = NativeRequest(operation: TransferOperation.importPackage.rawValue, space: space, password: password, path: path)
             }
             let result: ContainerSnapshot = try await self.client.json(request)
             // 服务端已解锁容器但界面会话已失效（例如中途锁定）：回锁服务端，不留未锁定会话。
@@ -358,7 +358,7 @@ import ImageIO
             while !Task.isCancelled {
                 let snapshot = self.client.transferProgress()
                 // 只展示导入方向的进度，导出方向的快照丢弃。
-                self.importProgress = snapshot?.operation == "import" ? snapshot : nil
+                self.importProgress = snapshot?.operationKind == .importFile ? snapshot : nil
                 try? await Task.sleep(for: .milliseconds(150))
             }
         }
@@ -377,7 +377,7 @@ import ImageIO
             if ticket == generation,
                let refreshed: ContainerSnapshot = try? await client.json(NativeRequest(operation: "refresh")), ticket == generation { container = refreshed }
             // 用户主动取消：给出温和的中止提示而不是错误弹窗。
-            if ticket == generation, let progress = client.transferProgress(), progress.phase == "cancelled" {
+            if ticket == generation, let progress = client.transferProgress(), progress.phaseKind == .cancelled {
                 notice = "导入已中止，已完成 \(progress.completed_files) 个文件（其中跳过 \(progress.skipped_files) 个）"
                 return
             }
@@ -531,7 +531,7 @@ import ImageIO
         let progress = Task { @MainActor in
             while !Task.isCancelled {
                 let snapshot = self.client.transferProgress()
-                self.importProgress = snapshot?.operation == "export" ? snapshot : nil
+                self.importProgress = snapshot?.operationKind == .exportFile ? snapshot : nil
                 try? await Task.sleep(for: .milliseconds(150))
             }
         }
@@ -555,7 +555,7 @@ import ImageIO
         do { try await self.streamExport([entry.path], to: target, ticket: ticket) }
         catch {
             // 用户取消导出：已导出的文件保留，给出温和提示。
-            if ticket == self.generation, self.client.transferProgress()?.phase == "cancelled" {
+            if ticket == self.generation, self.client.transferProgress()?.phaseKind == .cancelled {
                 self.notice = "导出已中止，已导出的文件已保留"
                 return
             }
@@ -595,7 +595,7 @@ import ImageIO
         let destination = folder.appendingPathComponent(filename)
         // 单文件走流式导出；整容器走服务端打包（export_package）。
         if let file { try await self.streamExport([file.name], to: destination, ticket: ticket) }
-        else { try await self.client.execute(NativeRequest(operation: "export_package", destination: destination.path)) }
+        else { try await self.client.execute(NativeRequest(operation: TransferOperation.exportPackage.rawValue, destination: destination.path)) }
         // 读出成品交给系统导出面板。
         let data = try Data(contentsOf: destination)
         if ticket == self.generation { self.export = ExportItem(name: filename, document: ExportDocument(data: data)) }
