@@ -9,6 +9,8 @@
 ///
 /// 业务定位：进度快照 operation 字段的类型化词汇；「哪些操作算传输、哪些
 /// 可取消」的判定集中在本类型，各消费者引用方法而不是各自维护字符串集合。
+///
+/// `pub enum` 声明一个公开枚举。每个变体只有名字，可以用 `Operation::Import` 这样的写法取值。
 #[derive(
     Debug,
     Clone,
@@ -21,11 +23,15 @@
     strum::AsRefStr,
     strum::IntoStaticStr,
 )]
+// Serde 在 JSON 编解码时使用小写下划线命名，例如 ImportPackage 对应 "import_package"。
 #[serde(rename_all = "snake_case")]
+// Strum 为 as_ref() 和转成 &'static str 的实现使用同样的命名规则。
 #[strum(serialize_all = "snake_case")]
 pub enum Operation {
     /// 空闲：尚未开始任何任务（快照默认值，线缆上为空串，保持历史格式）。
+    // 配合 derive(Default)，让 Operation::default() 返回 Operation::Idle。
     #[default]
+    // 分别覆盖 Serde 和 Strum 的命名规则，让 Idle 对应空字符串。
     #[serde(rename = "")]
     #[strum(serialize = "")]
     Idle,

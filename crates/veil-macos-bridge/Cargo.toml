@@ -23,6 +23,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # zeroize：请求副本、返回缓冲释放前对敏感字节清零（Zeroizing/zeroize）。
 zeroize = "1.9"
+strum = { version = "0.27", default-features = false, features = ["derive"] }
 
 [dev-dependencies]
 # tempfile：测试中创建隔离的临时目录作为 app 数据目录。

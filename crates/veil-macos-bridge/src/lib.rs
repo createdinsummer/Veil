@@ -397,7 +397,11 @@ fn serialize(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn veil_configure_app_data_dir(path: *const std::ffi::c_char) -> bool {
     if path.is_null() {
-        veil_core::logging::error("bridge", "configure_directory", "INVALID_ARGUMENTS");
+        veil_core::logging::error(
+            "bridge",
+            "configure_directory",
+            BridgeLogCode::InvalidArguments.into(),
+        );
         return false;
     }
     // C 字符串 → &str 的转换：先按 NUL 结尾解析为 CStr，再校验 UTF-8。
@@ -548,6 +552,12 @@ pub unsafe extern "C" fn veil_client_cancel_transfer(client: *const VeilService)
     catch_unwind(AssertUnwindSafe(|| unsafe { &*client }.cancel_transfer())).unwrap_or(false)
 }
 
+#[derive(strum::IntoStaticStr)]
+#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+enum BridgeLogCode {
+    InvalidArguments,
+}
+
 /// 解析Swift的JSON请求并同步执行，再返回有类型的桥接结果。
 /// 入参：client（*mut VeilService）为服务；data（*const u8）为只读JSON字节；length（usize）须1至1MiB。
 /// 返回值：成功kind0/2/3/4；参数、解析、服务或捕获panic失败为kind1文本。
@@ -559,17 +569,26 @@ pub unsafe extern "C" fn veil_client_cancel_transfer(client: *const VeilService)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn veil_client_call(
     client: *mut VeilService,
-    data: *const u8,
-    length: usize,
+    data: *const u8, //
+    length: usize, // 传给 Rust 的 JSON 请求的字节数。
 ) -> VeilBuffer {
+    // 校验传递给veil_client_call的请求
     if client.is_null() || data.is_null() || length == 0 || length > 1024 * 1024 {
-        veil_core::logging::error("bridge", "call", "INVALID_ARGUMENTS");
+        veil_core::logging::error("bridge", "call", BridgeLogCode::InvalidArguments.into());
         return VeilBuffer::error("请求参数无效");
     }
+    //
     catch_unwind(AssertUnwindSafe(|| {
         // 此原始JSON字节副本在作用域释放时零化；解析后的字段和调用方输入不是同一份内存。
-        let input = Zeroizing::new(unsafe { slice::from_raw_parts(data, length) }.to_vec());
-        let request = serde_json::from_slice::<Request>(&input).map_err(|error| {
+        let input = Zeroizing::new( // Zeroizing::new(...) 把副本包起来，等 input 离开作用域时，先把这份副本的字节写成 0，再释放内存
+            unsafe {
+            slice::from_raw_parts(data, length) // 借用请求数据
+        }.to_vec()// 复制副本
+        );
+        let request = serde_json::from_slice:: // 数据解析
+            <Request> // 指定解析出来的类型。
+            (&input) // 解析参数
+            .map_err(|error| { // 解析失败
             // 只记录解析类别与行列，不回显请求正文。
             veil_core::logging::error_with_code(
                 "bridge",
@@ -579,6 +598,7 @@ pub unsafe extern "C" fn veil_client_call(
             );
             "请求格式无效".to_owned()
         })?;
+        // 执行业务
         execute(unsafe { &*client }, request)
     }))
     .unwrap_or_else(|_| Err("本次操作未完成，请重新打开容器".into()))
