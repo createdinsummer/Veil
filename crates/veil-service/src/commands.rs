@@ -341,19 +341,7 @@ impl PackPlan {
         self.container.recovered_link()
     }
 }
-/// 打包结果：容器名、关联链接路径、输出包路径、文件数与包大小（用于展示）。
-pub struct PackResult {
-    /// 容器展示名称。
-    pub name: String,
-    /// 与容器关联的链接文件路径（若有）。
-    pub link_path: Option<PathBuf>,
-    /// 最终生成的 .veil 包路径。
-    pub output: PathBuf,
-    /// 包内文件总数。
-    pub file_count: usize,
-    /// 包文件大小（字节）。
-    pub size: u64,
-}
+pub use veil_protocol::command::PackResult;
 
 /// 确定待备份容器与包输出位置，并拒绝已观察到的输出占用。
 /// 入参：selector（&str）为容器选择器；output（`Option<&str>`）为显式路径，可无 .veil 后缀；None 使用当前目录下原容器名加 .vault.veil。

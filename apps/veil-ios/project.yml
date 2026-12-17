@@ -41,9 +41,19 @@ targets:
   VeilIOS:
     type: application
     platform: iOS
+    # 只为进程内的回环服务允许 HTTP，不放宽外部网络的传输要求。
+    info:
+      path: Info.plist
+      properties:
+        NSAppTransportSecurity:
+          NSExceptionDomains:
+            "127.0.0.1":
+              NSExceptionAllowsInsecureHTTPLoads: true
     # 源目录列表：Sources 提供 Swift 和桥接声明，Resources 提供品牌及资源目录。
     sources:
       - path: Sources
+      # macOS 与 iOS 使用同一份请求模型、连接管理和订阅实现。
+      - path: ../veil-macos/Sources/VeilMac/Protocol/LocalTransport.swift
       - path: Resources
     settings:
       base:

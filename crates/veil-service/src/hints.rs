@@ -7,18 +7,8 @@
 //!    首次允许显示时先写标记，再把显示决定返回调用方，下次不再重复。
 //! 链接恢复类提示不做一次性标记，每次触发都提示。
 use crate::{config::HintLevel, storage::app::AppStore};
-/// 提示场景：每种提示的业务触发点。
-#[derive(Clone, Copy)]
-pub enum HintKind {
-    /// 首次初始化容器时的入门提示。
-    FirstInit,
-    /// 首次打包（导出 .veil 文件）时的提示。
-    FirstPack,
-    /// 首次解包（从 .veil 文件导入）时的安全提示。
-    FirstUnpack,
-    /// 链接缺失后通过本机缓存恢复等恢复入口的提示；此枚举本身不要求重新输入密码。
-    LinkRecovery,
-}
+pub use veil_protocol::command::HintKind;
+
 /// 功能：按用户提示策略筛选一条场景是否有资格显示。
 /// 入参：kind: HintKind 为初始化/打包/解包/链接恢复场景；level: HintLevel 为 Full、Brief、Off。
 /// 返回值：Off 全 false，Full 全 true，Brief 仅 FirstUnpack 和 LinkRecovery 为 true。

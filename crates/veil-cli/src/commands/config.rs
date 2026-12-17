@@ -7,9 +7,22 @@
 use crate::error::Result;
 use crate::i18n;
 use colored::Colorize;
-use veil_service::config::HintLevel;
+use veil_protocol::command::{Command, HintLevel};
 
-use veil_service::{ServiceRequest, ServiceResponse};
+/// 设置命令只读取展示所需字段，忽略空间中嵌套的容器清单。
+#[derive(serde::Deserialize)]
+struct Summary {
+    spaces: Vec<Space>,
+    default_space_id: String,
+    container_count: usize,
+    link_count: usize,
+}
+#[derive(serde::Deserialize)]
+struct Space {
+    id: String,
+    name: String,
+    path: String,
+}
 
 /// 根据是否给出提示级别决定保存设置或显示配置摘要。
 /// 入参：hint_level（`Option<String>`）为full/brief/off；_show（bool）为旧接口保留值，当前未读取。
@@ -34,18 +47,15 @@ pub fn run(hint_level: Option<String>, _show: bool) -> Result<()> {
 /// 注意事项：“自定义”仅指ID不等默认ID的空间；容器/链接计数来自本机缓存而非扫描所有卷。多次服务请求非同一事务快照。
 fn show_config() -> Result<()> {
     // effective_level 同时考虑配置文件与 VEIL_HINTS，展示用户真正会看到的级别。
-    let config = match super::request(ServiceRequest::ReadConfigSummary)? {
-        ServiceResponse::ConfigSummary(summary) => summary,
-        // 响应类型与请求不匹配属于服务协议错误。
-        _ => return Err(veil_core::error::VeilError::WorkError("服务响应类型不符".into()).into()),
-    };
+    let client = super::Client::new()?;
+    let config: Summary = client.command(Command::ConfigSummary {})?;
     let effective_level = crate::hints::current_level();
 
     crate::outln!("\n{}", i18n::t("config.title").cyan().bold());
     crate::outln!();
 
     // 本机配置文件（app.db）路径；展示失败不致命，静默跳过。
-    if let Ok(ServiceResponse::ConfigPath(path)) = super::request(ServiceRequest::ConfigPath) {
+    if let Ok(path) = client.command::<std::path::PathBuf>(Command::ConfigPath {}) {
         crate::outln!(
             "  {}",
             i18n::t1("config.path", "path", &path.display().to_string()).bright_black()

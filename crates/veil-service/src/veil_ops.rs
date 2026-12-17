@@ -110,43 +110,7 @@ impl AddFileSpec {
     }
 }
 
-/// 删除操作命中的路径类型。
-///
-/// 业务定位：告诉调用方这次 `rm` 删掉的是一个文件还是整个目录，
-/// 前端据此决定是刷新单个文件条目还是整个目录子树。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemovedPathKind {
-    /// 删除的是单个文件。
-    File,
-    /// 删除的是目录及其全部文件。
-    Directory,
-}
-
-/// 移动操作命中的路径类型。
-///
-/// 业务定位：告诉调用方这次 `mv` 移动的是文件还是目录；
-/// 目录移动只改父指针，不批量重写后代完整路径。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MovedPathKind {
-    /// 移动的是单个文件。
-    File,
-    /// 移动的是目录及其全部子文件。
-    Directory,
-}
-
-/// 容器内路径的类型。
-///
-/// 业务定位：查询"容器里这个路径是什么"的结果枚举，
-/// 携带规范化后的实际路径，供界面决定展示与后续操作。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ContainerPathKind {
-    /// 该路径指向一个文件，携带规范化后的文件路径。
-    File(String),
-    /// 该路径指向一个目录，携带规范化后的目录路径。
-    Directory(String),
-    /// 该路径在容器中不存在，携带规范化后的查询路径。
-    Missing(String),
-}
+pub use veil_protocol::command::{ContainerPathKind, MovedPathKind, RemovedPathKind};
 
 /// 容器生命周期操作的门面（统一入口）。
 ///

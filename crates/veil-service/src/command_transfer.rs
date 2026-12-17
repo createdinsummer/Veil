@@ -2,42 +2,35 @@
 //!
 //! 所属业务模块：veil-service 的「命令与传输协议封装」。它把 session 层维护的容器会话
 //! （一次解锁期间持有的容器目录、容器 ID 与密码）与导入/导出流水线（多线程逐文件
-//! 加密/解密）组合起来，形成 CLI 可直接调用的流式导入/导出入口。
+//! 加密/解密）组合起来，为命令协议和进程内调用提供同一套导入/导出管线。
 //!
 //! 文件内核心清单：
 //! - `TransferResult`：一次流式传输结束后的统计结果（总数、完成、跳过、目标与密文名）；
 //! - `CancelOnUnwind`：回退守卫，回调发生 panic 时自动请求取消传输；
 //! - `drive`：传输主循环——后台线程干活，主线程轮询冲突队列并回调调用方逐条决策；
-//! - `ContainerHandle::stream_import` / `stream_export`：面向 CLI 的导入/导出业务入口。
+//! - `Driver`：在同步回调和本机协议的队列登记之间选择，复用路径检查与传输逻辑。
 //!
 //! 依赖能力：veil-core 的 Progress 与日志上下文，以及 service 的 ConflictQueue。冲突队列满会拒绝推送，
 //! 上游流水线先按剩余容量暂停检查阶段形成背压，调用线程领取展示批次并回写选择，不是队列自身阻塞入队。
 //!
 //! 整体业务目标：一次调用完成「扫描 → 流式处理 → 冲突暂停等待用户决策 → 汇总结果」，
-//! 用户通过 decide 回调决定跳过/覆盖/中止，通过 report 回调刷新终端进度展示。
+//! CLI 通过本机协议提交冲突决议并查询进度，同步调用方仍可使用 decide 和 report 回调。
 use crate::{
     commands::{ContainerHandle, ImportConflict, ImportDecision},
     error::VeilError,
     session::{ServiceError, SessionImportAction, SessionImportResolution},
     transfer_conflicts::ConflictQueue,
 };
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use veil_core::progress::{Progress, Snapshot};
 use veil_core::protocol::Operation;
 
-/// 一次流式导入/导出的最终统计结果，供调用方（CLI/桌面端）展示。
-pub struct TransferResult {
-    /// 本次传输计划处理的文件总数（扫描完成后才稳定）。
-    pub total_files: u64,
-    /// 已处理文件数，包含跳过项；非跳过完成数量可在需要时用 completed_files - skipped_files 解释。
-    pub completed_files: u64,
-    /// 被跳过的文件数：内容相同或用户选择跳过。
-    pub skipped_files: u64,
-    /// 单文件导入的映射目标，跳过也可有值；目录导入或导出为空，结束时还会检查源是否仍为文件。
-    pub target: Option<String>,
-    /// 单文件导入成功后该文件的密文文件名（如 xxxx.enc）；导出时为空。
-    pub encrypted_name: Option<String>,
-}
+pub use veil_protocol::command::TransferResult;
+
 /// 调用线程的异常展开守卫，元组借用当前传输 Progress。
 /// 回调等路径 panic 时尽力请求取消，帮助工作线程到检查点停止；不保证取消一定仍可被受理。
 struct CancelOnUnwind<'a>(&'a Progress);
@@ -147,6 +140,70 @@ fn drive<W: Send, R: Send>(
     report(progress.snapshot());
     result
 }
+/// 同一导入/导出管线的决议来源。同步调用由本线程逐项询问；网络调用把队列
+/// 登记到会话，等待另一个已认证请求提交整批决议。
+pub(crate) enum Driver<'a, W> {
+    Local {
+        decide: &'a mut dyn FnMut(&ImportConflict) -> Result<ImportDecision, VeilError>,
+        report: &'a mut dyn FnMut(Snapshot),
+    },
+    Network {
+        progress: &'a Progress,
+        slot: &'a Mutex<Option<Arc<ConflictQueue<W>>>>,
+    },
+}
+
+/// 登记随工作作用域释放，避免异常退出后客户端仍可查询上一批冲突。
+struct Registration<'a, W>(&'a Mutex<Option<Arc<ConflictQueue<W>>>>);
+impl<W> Drop for Registration<'_, W> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = None;
+        }
+    }
+}
+
+impl<W: Send> Driver<'_, W> {
+    /// 为同步调用独立创建进度，为网络请求复用所属实例的进度及取消标志。
+    fn progress(&self) -> Progress {
+        match self {
+            Self::Local { .. } => Progress::default(),
+            Self::Network { progress, .. } => (*progress).clone(),
+        }
+    }
+
+    /// 执行一次流式工作并确保冲突队列与进度使用同一个生命周期。
+    /// 入参：operation 区分导入和导出；control 是管线的实际冲突队列；work 只执行一次。
+    /// 返回值：原始工作结果；异常：登记锁不可用时不启动工作。
+    /// 注意事项：HTTP 已在阻塞线程执行，等待决议时不持登记锁，也不另起轮询线程。
+    fn run<R: Send>(
+        self,
+        operation: Operation,
+        progress: &Progress,
+        control: &Arc<ConflictQueue<W>>,
+        work: impl FnOnce() -> Result<R, ServiceError> + Send,
+    ) -> Result<R, ServiceError> {
+        match self {
+            Self::Local { decide, report } => {
+                drive(operation, progress, control, work, decide, report)
+            }
+            Self::Network { slot, .. } => {
+                *slot.lock().map_err(|_| ServiceError::StateUnavailable)? =
+                    Some(Arc::clone(control));
+                let _registration = Registration(slot);
+                let _scope = progress.begin(operation);
+                let result = work();
+                if progress.snapshot().cancel_requested {
+                    progress.finish_cancelled();
+                } else {
+                    progress.finish(result.is_ok());
+                }
+                result
+            }
+        }
+    }
+}
+
 impl ContainerHandle {
     /// 功能：将一个普通文件或目录流式导入本句柄指向的容器，并把目标占用交给调用方逐条决策。
     /// 入参：self: &ContainerHandle 为已定位容器入口；source: &Path 为存在且可表示为 UTF-8 的文件/目录；destination: `Option<&str>` 为容器内目标，
@@ -161,8 +218,27 @@ impl ContainerHandle {
         source: &Path,
         destination: Option<&str>,
         password: &str,
-        decide: impl FnMut(&ImportConflict) -> Result<ImportDecision, VeilError>,
-        report: impl FnMut(Snapshot),
+        mut decide: impl FnMut(&ImportConflict) -> Result<ImportDecision, VeilError>,
+        mut report: impl FnMut(Snapshot),
+    ) -> Result<TransferResult, ServiceError> {
+        self.import_with(
+            source,
+            destination,
+            password,
+            Driver::Local {
+                decide: &mut decide,
+                report: &mut report,
+            },
+        )
+    }
+
+    /// 以指定决议来源执行同一组路径检查、传输和统计，文件内容始终在本机管线内处理。
+    pub(crate) fn import_with(
+        &self,
+        source: &Path,
+        destination: Option<&str>,
+        password: &str,
+        driver: Driver<'_, crate::import_pipeline::Work>,
     ) -> Result<TransferResult, ServiceError> {
         use crate::import::ImportError;
         // 来源必须先存在，否则没有可导入的内容。
@@ -212,40 +288,33 @@ impl ContainerHandle {
             .ok_or_else(|| ImportError::InvalidDestination(source.display().to_string()))?
             .to_owned();
         // 进度对象与冲突队列：驱动线程和工作线程共享。
-        let progress = Progress::default();
+        let progress = driver.progress();
         let control = Arc::new(ConflictQueue::default());
         // 把取消标志挂到文件租约选项上，用户取消时等待租约的线程一并退出。
         let mut options = crate::storage::locks::default_options();
         options.cancellation = Some(progress.cancellation_flag());
         let manager = self.manager().with_lock_options(options);
-        let result = drive(
-            Operation::Import,
-            &progress,
-            &control,
-            || {
-                // 提前认证，将错误密码直接交给 CLI 错误码映射，不包装成单文件失败。
-                drop(manager.open_db(password)?);
-                // 真正的导入流水线：扫描来源、加密写盘、冲突入队。
-                let result = crate::import_pipeline::run_mapped(
-                    &manager,
-                    password,
-                    vec![source_text],
-                    String::new(),
-                    &progress,
-                    &control,
-                    Some(target.clone()),
-                );
-                // 空文件夹视为成功（无文件可导），避免把用户误操作当成失败。
-                match result {
-                    Err(ServiceError::InvalidInput("选择的文件夹没有可添加的文件")) => {
-                        Ok(())
-                    }
-                    result => result,
+        let result = driver.run(Operation::Import, &progress, &control, || {
+            // 提前认证，将错误密码直接交给 CLI 错误码映射，不包装成单文件失败。
+            drop(manager.open_db(password)?);
+            // 真正的导入流水线：扫描来源、加密写盘、冲突入队。
+            let result = crate::import_pipeline::run_mapped(
+                &manager,
+                password,
+                vec![source_text],
+                String::new(),
+                &progress,
+                &control,
+                Some(target.clone()),
+            );
+            // 空文件夹视为成功（无文件可导），避免把用户误操作当成失败。
+            match result {
+                Err(ServiceError::InvalidInput("选择的文件夹没有可添加的文件")) => {
+                    Ok(())
                 }
-            },
-            decide,
-            report,
-        );
+                result => result,
+            }
+        });
         result?;
         let snapshot = progress.snapshot();
         // 单文件且确实完成了导入时，回查数据库取新密文文件名（随机 .enc 名）用于展示。
@@ -279,36 +348,48 @@ impl ContainerHandle {
         name: &str,
         destination: &Path,
         password: &str,
-        decide: impl FnMut(&ImportConflict) -> Result<ImportDecision, VeilError>,
-        report: impl FnMut(Snapshot),
+        mut decide: impl FnMut(&ImportConflict) -> Result<ImportDecision, VeilError>,
+        mut report: impl FnMut(Snapshot),
+    ) -> Result<TransferResult, ServiceError> {
+        self.export_with(
+            name,
+            destination,
+            password,
+            Driver::Local {
+                decide: &mut decide,
+                report: &mut report,
+            },
+        )
+    }
+
+    /// 以指定决议来源执行同一组路径检查、传输和统计，文件内容始终在本机管线内处理。
+    pub(crate) fn export_with(
+        &self,
+        name: &str,
+        destination: &Path,
+        password: &str,
+        driver: Driver<'_, crate::export_pipeline::Work>,
     ) -> Result<TransferResult, ServiceError> {
         // 与导入对称：进度对象、冲突队列、带取消标志的租约选项。
-        let progress = Progress::default();
+        let progress = driver.progress();
         let control = Arc::new(ConflictQueue::default());
         let mut options = crate::storage::locks::default_options();
         options.cancellation = Some(progress.cancellation_flag());
         let manager = self.manager().with_lock_options(options);
-        drive(
-            Operation::Export,
-            &progress,
-            &control,
-            || {
-                // 提前认证密码；随后执行真正的导出流水线。
-                drop(manager.open_db(password)?);
-                crate::export_pipeline::run(
-                    &manager,
-                    password,
-                    vec![name.to_owned()],
-                    destination,
-                    &progress,
-                    &control,
-                    true,
-                )?;
-                Ok(())
-            },
-            decide,
-            report,
-        )?;
+        driver.run(Operation::Export, &progress, &control, || {
+            // 提前认证密码；随后执行真正的导出流水线。
+            drop(manager.open_db(password)?);
+            crate::export_pipeline::run(
+                &manager,
+                password,
+                vec![name.to_owned()],
+                destination,
+                &progress,
+                &control,
+                true,
+            )?;
+            Ok(())
+        })?;
         // 导出只关心数量统计，目标路径与密文名固定为空。
         let snapshot = progress.snapshot();
         Ok(TransferResult {

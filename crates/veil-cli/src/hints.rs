@@ -11,9 +11,7 @@ use crate::error::Result;
 use crate::i18n;
 use colored::Colorize;
 use std::path::Path;
-use veil_service::config::HintLevel;
-use veil_service::hints::HintKind;
-use veil_service::{ServiceRequest, ServiceResponse};
+use veil_protocol::command::{Command, HintKind, HintLevel};
 
 /// 取得环境覆盖与持久偏好合并后的提示级别。
 /// 入参：无，读取VEIL_HINTS。
@@ -23,13 +21,10 @@ use veil_service::{ServiceRequest, ServiceResponse};
 pub fn current_level() -> HintLevel {
     // 进程级覆盖变量存在与否都交给服务层，这里只负责取值。
     let value = std::env::var("VEIL_HINTS").ok();
-    match crate::commands::request(ServiceRequest::EffectiveHintLevel {
-        override_value: value.as_deref(),
-    }) {
-        Ok(ServiceResponse::EffectiveHintLevel(level)) => level,
-        // 服务层异常时保守地按完整提示处理，避免丢失重要使用说明。
-        _ => HintLevel::Full,
-    }
+    crate::commands::request(Command::EffectiveHintLevel {
+        override_value: value,
+    })
+    .unwrap_or(HintLevel::Full)
 }
 
 /// 请求保存用户的提示偏好。
@@ -38,11 +33,9 @@ pub fn current_level() -> HintLevel {
 /// 异常：非法级别、设置保存或非预期响应返回CommandError。
 /// 注意事项：不修改VEIL_HINTS，所以新设置未必立即成为本进程有效级别。
 pub fn set_hint_level(level: &str) -> Result<HintLevel> {
-    match crate::commands::request(ServiceRequest::SetHintLevel { level })? {
-        ServiceResponse::HintLevelSet(level) => Ok(level),
-        // 请求与响应类型不匹配属于服务协议错误。
-        _ => Err(veil_core::error::VeilError::WorkError("服务响应类型不符合请求".into()).into()),
-    }
+    crate::commands::request(Command::SetHintLevel {
+        level: level.into(),
+    })
 }
 
 /// 请求服务决定某类提示是否应显示，并对一次性类型先登记标记。
@@ -52,13 +45,11 @@ pub fn set_hint_level(level: &str) -> Result<HintLevel> {
 /// 注意事项：一次性标记发生在真正打印前，输出失败也可能已记展示；链接恢复不记次数。
 fn should_show(kind: HintKind) -> bool {
     let value = std::env::var("VEIL_HINTS").ok();
-    match crate::commands::request(ServiceRequest::ShouldShowHint {
+    crate::commands::request(Command::ShouldShowHint {
         kind,
-        override_value: value.as_deref(),
-    }) {
-        Ok(ServiceResponse::ShowHint(show)) => show,
-        _ => false,
-    }
+        override_value: value,
+    })
+    .unwrap_or(false)
 }
 
 /// 展示首次创建后的数据目录、链接和备份用法。

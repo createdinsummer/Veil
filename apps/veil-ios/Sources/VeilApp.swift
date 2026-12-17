@@ -155,7 +155,7 @@ struct RootView: View {
                             Button("导入加密备份", systemImage: "square.and.arrow.down") { importingPackage = true }
                                 .disabled(store.space?.isAvailable != true)
                             Divider()
-                            Button("导出错误日志", systemImage: "doc.text") { store.prepareErrorLogExport() }
+                            Button("导出错误日志", systemImage: "doc.text") { Task { await store.prepareErrorLogExport() } }
                             Button("清理数据", systemImage: "trash", role: .destructive) { confirmClearData = true }
                         } else {
                             // ——已解锁：导入 / 导出入口——
@@ -181,7 +181,7 @@ struct RootView: View {
                                     // 展示服务 waiting_files；该计数代表等待处理项，不能仅凭这里判断都是同名冲突。
                                     if progress.waiting_files > 0 { Text("待选择：\(progress.waiting_files) 个文件").font(.caption) }
                                 }
-                                Button("取消") { store.cancelImport() }
+                                Button("取消") { Task { await store.cancelImport() } }
                             }
                         }.padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
                     }
@@ -334,7 +334,7 @@ struct RootView: View {
                         // 首页维护入口；这里的备份导入按钮未按空间可用性单独禁用，选择回调还会检查是否存在空间。
                         Section("其他操作") {
                             Button("导入加密备份", systemImage: "square.and.arrow.down") { importingPackage = true }
-                            Button("导出错误日志", systemImage: "doc.text") { store.prepareErrorLogExport() }
+                            Button("导出错误日志", systemImage: "doc.text") { Task { await store.prepareErrorLogExport() } }
                             Button("清理数据", systemImage: "trash", role: .destructive) { confirmClearData = true }
                         }
                     } label: { HStack { Text(store.space?.name ?? "选择空间").lineLimit(1); Image(systemName: "chevron.down") }.font(.subheadline.weight(.medium)) }

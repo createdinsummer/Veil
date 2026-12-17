@@ -144,7 +144,7 @@ struct TaskCenterView: View {
         panel.nameFieldStringValue = "Veil-错误日志.json"
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            store.exportErrorLogs(to: url)
+            Task { await store.exportErrorLogs(to: url) }
         }
     }
 
@@ -267,7 +267,7 @@ private struct TaskSummaryCard: View {
             HStack {
                 Spacer()
                 // 只请求取消，不在此等待工作线程结束或撤销已经完成的文件。
-                Button(cancelText) { store.cancelTransfer() }
+                Button(cancelText) { Task { await store.cancelTransfer() } }
                     .buttonStyle(VeilButtonStyle())
                     .disabled(!canCancel)
             }

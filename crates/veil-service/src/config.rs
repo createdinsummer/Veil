@@ -33,42 +33,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// 界面提示级别：Full 显示完整提示，Brief 只显示简略提示，Off 完全关闭。
-/// 序列化为小写 "full"/"brief"/"off"，持久化在 app.db 的 user_setting 表。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum HintLevel {
-    Full,
-    Brief,
-    Off,
-}
-impl HintLevel {
-    /// 功能：把提示策略转成用户设置使用的规范文本，便于保存或展示。
-    /// 入参：self: HintLevel 为 Full、Brief 或 Off 之一。
-    /// 返回值：&'static str，依次为 full、brief、off。
-    /// 异常：枚举匹配，不返回错误。
-    /// 注意事项：只转换表示，不写入 app.db，也不检查某条具体提示是否已经展示。
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Full => "full",
-            Self::Brief => "brief",
-            Self::Off => "off",
-        }
-    }
-    /// 功能：解释用户输入或本机设置中的提示策略文本。
-    /// 入参：value: &str 为级别文本，允许首尾空白和 ASCII 大小写变体。
-    /// 返回值：识别 full/brief/off 为 Some(HintLevel)，其他文本或空文本为 None。
-    /// 异常：不访问数据库，不返回 Result。
-    /// 注意事项：未知值不会在这里默认成 Full，回退或拒绝由调用方决定。
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "full" => Some(Self::Full),
-            "brief" => Some(Self::Brief),
-            "off" => Some(Self::Off),
-            _ => None,
-        }
-    }
-}
+pub use veil_protocol::command::HintLevel;
+
 /// 用户偏好集合（当前只有提示级别；未来可扩展更多偏好项）。
 #[derive(Debug, Clone)]
 pub struct UserSettings {

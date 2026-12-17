@@ -1,5 +1,5 @@
 //! `veil list` 子命令：列出工作区容器的文件清单。
-//! 所属模块：CLI命令适配。核心run展示FileEntry，format_size/format_time负责可读格式；依赖服务元数据和本地时区，不读正文。
+//! 所属模块：CLI命令适配。核心run展示FileSummary，format_size/format_time负责可读格式；依赖服务元数据和本地时区，不读正文。
 //!
 //! 输出每个文件的名称、版本数、明文大小、加密时间与总大小；只解密元数据，
 //! 不打开任何文件密文，因此速度快且不触碰内容。
@@ -15,7 +15,7 @@ use colored::Colorize;
 pub fn run(veil_name: &str, password: Option<String>) -> Result<()> {
     // list 只读取容器元数据，不需要打开每个文件 blob。
     let resolved = super::resolve_veil(veil_name)?;
-    let manager = super::container_client(&resolved);
+    let manager = &resolved;
     let display_name = resolved.name();
 
     let password_str = super::prompt_password(crate::i18n::t("prompt.veil_password"), password)?;
@@ -63,7 +63,7 @@ pub fn run(veil_name: &str, password: Option<String>) -> Result<()> {
         // 版本数是版本历史链的长度，代表该文件内容继承的代数。
         crate::outln!(
             "     版本: {}  大小: {}  加密时间: {}",
-            file.version_history.len(),
+            file.version,
             format_size(file.size),
             format_time(&file.encrypted_at)
         );

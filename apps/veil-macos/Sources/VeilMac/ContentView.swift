@@ -152,7 +152,7 @@ struct ContentView: View {
         panel.nameFieldStringValue = "Veil-错误日志.json"
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            store.exportErrorLogs(to: url)
+            Task { await store.exportErrorLogs(to: url) }
         }
     }
 }
@@ -281,7 +281,7 @@ struct TransferProgressView: View {
             // 这里只对普通导入/导出且阶段在白名单内显示取消；按钮文案固定为“中止导入”，动作仍取消当前传输。
             // cancelRequested 只是已发出请求，不能据此断言工作线程已经停止或已完成文件被回滚。
             if let progress, progress.operationKind?.isFileTransfer == true, progress.phaseKind?.isCancellable == true {
-                Button(progress.cancelRequested ? "正在中止…" : "中止导入") { store.cancelTransfer() }
+                Button(progress.cancelRequested ? "正在中止…" : "中止导入") { Task { await store.cancelTransfer() } }
                     .buttonStyle(VeilButtonStyle()).disabled(progress.cancelRequested)
             }
         }

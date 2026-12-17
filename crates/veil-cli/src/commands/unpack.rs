@@ -6,8 +6,7 @@
 
 use crate::error::Result;
 use colored::Colorize;
-use veil_service::workflow::UnpackOptions;
-use veil_service::{ServiceRequest, ServiceResponse};
+use veil_protocol::command::{Command, PlanView, UnpackedContainer};
 
 /// 准备还原位置后用密码验证备份，发布容器目录、登记并显示结果。
 /// 入参：package_path为包文件；veil_name（`Option<&str>`）为新展示名，None从包名推导；work_name为可选空间ID/名称；link_output为可选新链接；password为可选显式包密码。
@@ -22,38 +21,21 @@ pub fn run(
     password: Option<String>,
 ) -> Result<()> {
     // 先准备解包计划，尚未还原容器或写新链接；配置选择可能初始化应用库/空间目录。
-    let plan = match super::request(ServiceRequest::PrepareUnpack {
-        options: UnpackOptions {
-            package_path,
-            name: veil_name,
-            work_name,
-            link_output,
-        },
-    })? {
-        ServiceResponse::UnpackPrepared(plan) => plan,
-        // 响应类型与请求不匹配属于服务协议错误。
-        _ => {
-            return Err(
-                veil_core::error::VeilError::WorkError("服务响应类型不符合请求".into()).into(),
-            );
-        }
-    };
+    let client = super::Client::new()?;
+    let plan: PlanView = client.command(Command::PrepareUnpack {
+        package_path: package_path.into(),
+        name: veil_name.map(Into::into),
+        work_name: work_name.map(Into::into),
+        link_output: link_output.map(Into::into),
+    })?;
     crate::outln!("{}", crate::i18n::t("unpack.in_progress").cyan());
     // 提交时需要密码：验证密码与容器身份，校验密文集合与分块认证。
     let password = super::prompt_password(crate::i18n::t("prompt.veil_password"), password)?;
     use secrecy::ExposeSecret;
-    let unpacked = match super::request(ServiceRequest::CommitUnpack {
-        plan,
-        password: password.expose_secret(),
-    })? {
-        ServiceResponse::Unpacked(unpacked) => unpacked,
-        // 响应类型与请求不匹配属于服务协议错误。
-        _ => {
-            return Err(
-                veil_core::error::VeilError::WorkError("服务响应类型不符合请求".into()).into(),
-            );
-        }
-    };
+    let unpacked: UnpackedContainer = client.command(Command::Commit {
+        id: plan.id,
+        password: Some(password.expose_secret().into()),
+    })?;
     // 解包成功：输出容器名、文件数量与发布目录。
     crate::outln!(
         "{}",

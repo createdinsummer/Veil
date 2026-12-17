@@ -15,7 +15,7 @@ use colored::Colorize;
 pub fn run(veil_name: &str, from: &str, to: &str, password: Option<String>) -> Result<()> {
     // mv 只改变元数据中的原始路径，不复制或重新加密 blob。
     let resolved = super::resolve_veil(veil_name)?;
-    let manager = super::container_client(&resolved);
+    let manager = &resolved;
 
     let password_str = super::prompt_password(crate::i18n::t("prompt.veil_password"), password)?;
 

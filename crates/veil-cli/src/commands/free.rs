@@ -29,7 +29,7 @@ enum TreeNode {
 pub fn run(veil_name: &str, password: Option<String>) -> Result<()> {
     // 解析后绑定稳定 ID，展示名称以实际元数据为准。
     let resolved = super::resolve_veil(veil_name)?;
-    let manager = super::container_client(&resolved);
+    let manager = &resolved;
 
     let password_str = super::prompt_password(crate::i18n::t("prompt.veil_password"), password)?;
 
@@ -77,11 +77,11 @@ pub fn run(veil_name: &str, password: Option<String>) -> Result<()> {
 }
 
 /// 从每份文件的内部路径构造展示目录树。
-/// 入参：files（`&[FileEntry]`）每项为完整逻辑文件路径和大小。
+/// 入参：files（`&[FileSummary]`）每项为完整逻辑文件路径和大小。
 /// 返回值：`BTreeMap<String,TreeNode>`，键为本层名称，值为文件大小或子目录映射，按键排序。
 /// 异常：无Result返回；内部类型分支不变量破坏可触发unreachable panic。
 /// 注意事项：忽略空路径分段；中间同名文件会被目录替换，末级insert也会覆盖先前节点，异常清单不报错。不会从目录元数据补空目录。
-fn build_tree(files: &[veil_core::metadata::FileEntry]) -> BTreeMap<String, TreeNode> {
+fn build_tree(files: &[veil_protocol::command::FileSummary]) -> BTreeMap<String, TreeNode> {
     // 根映射：容器根下的顶层名称 → 节点。
     let mut root = BTreeMap::new();
 

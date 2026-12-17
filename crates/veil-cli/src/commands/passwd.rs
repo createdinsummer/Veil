@@ -21,7 +21,7 @@ pub fn run(
 ) -> Result<()> {
     // 密码修改必须作用于容器工作区，而不是链接文件本身。
     let resolved = super::resolve_veil(veil_name)?;
-    let manager = super::container_client(&resolved);
+    let manager = &resolved;
 
     crate::outln!("{}", crate::i18n::t("passwd.changing").cyan());
 

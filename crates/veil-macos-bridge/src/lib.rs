@@ -1,42 +1,48 @@
-//! macOS 客户端专用的 C ABI。仅转换调用参数，业务仍由 veil-service 执行。
+//! macOS / iOS 客户端共用的 C ABI。仅转换调用参数，业务仍由 veil-service 执行。
 //!
-//! 文件作用：本文件是 veil-macos-bridge 的全部实现——把 veil-service 的能力
-//! 包装成 C 风格导出函数（C ABI=跨语言函数调用接口），供 macOS/iOS SwiftUI
-//! 客户端（apps/veil-macos/Sources/VeilMac/ServiceClient.swift）经 FFI
-//! （FFI=外部函数接口，一种语言调用另一种语言编译出的函数）调用。
-//! 所属业务模块：Veil 的原生桥接层（桌面端与 Rust 服务的连接件）。
+//! 文件作用：http 子模块管理内嵌服务。两端共用的 LocalTransport.swift 经 C ABI
+//! （跨语言函数调用接口）配置目录、启动服务、获取地址和凭证并停止服务。
+//! 当前客户端的业务、进度及日志导出使用本机协议，原生写日志和刷新入口保留，
+//! 使网络故障也能留下诊断。旧版 veil_client_* 符号只用于兼容原有调用方。
+//! 所属业务模块：Veil 的原生桥接层，供桌面端和移动端共用。
 //! 核心清单：VeilBuffer（跨边界传递的缓冲区）、Request（按 operation 标签
-//! 反序列化的请求枚举）、execute（请求翻译与执行）、serialize（响应转缓冲
-//! 区），以及导出的 C 函数 veil_configure_app_data_dir / veil_client_new /
+//! 反序列化的公共请求枚举）、execute（公共分发与原生响应转换），以及导出的 C 函数
+//! veil_http_* / veil_configure_app_data_dir / veil_client_new /
 //! veil_client_call / veil_client_progress / veil_client_cancel_transfer /
 //! veil_client_free / veil_buffer_free / veil_log_* 系列。
 //! 依赖能力：veil-service 的 VeilService（业务执行）、serde/serde_json
 //! （请求响应编解码）、zeroize（敏感数据清零）。
-//! 约定（与 Swift 侧对应）：
+//! 约定（兼容入口的缓冲种类也列在下方）：
 //! - 内存管理“谁分配谁释放”：本库返回的每个 VeilBuffer 都由 Swift 调用
 //!   veil_buffer_free 归还（Rust 侧 Box 重建后释放并清零），调用方不可自行 free；
 //! - 错误码约定用 VeilBuffer.kind：0=JSON、1=UTF-8 错误文本、2=文件二进制、
 //!   3=不稳定的文件二进制、4=不稳定的导出结果；
-//! - 请求、进度和日志等入口用catch_unwind处理可展开panic；配置、创建及释放入口无同样包装。
+//! - 请求、进度、日志和 HTTP 生命周期入口捕获可展开 panic；原有目录配置和客户端创建、释放入口未包装。
 //!   捕获不验证裸指针，不能恢复未定义行为或进程中止；各函数须遵守下方Safety约束。
-//! - 客户端句柄（*mut VeilService）由 veil_client_new 分配、veil_client_free
+//! - 旧版客户端句柄（*mut VeilService）由 veil_client_new 分配、veil_client_free
 //!   释放，期间允许并发调用。
-//! 业务目标：让 SwiftUI 界面只面对“JSON 进、缓冲出”的稳定接口，业务规则、
+//! 业务目标：由原生层保管服务生命周期，网络层传递命令与路径，业务规则、
 //! 容器管理、导入导出冲突判定等全部留在 veil-service 中。
+mod http;
+pub use http::{veil_http_endpoint, veil_http_start, veil_http_stop};
+
 // 导入说明：serde 负责请求枚举与响应的序列化反序列化；panic 工具用于在
 // FFI 边界捕获 Rust panic；指针/切片工具用于 C 指针与 Rust 切片的互转；
-// VeilService 是业务入口；zeroize 保证密码等敏感字节释放前被清零。
-use serde::Deserialize;
+// VeilService 是业务入口；zeroize 清理本层持有的请求字节副本和返回缓冲。
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     ptr, slice,
 };
-use veil_service::session::{ServiceRequest, ServiceResponse, VeilService};
+use veil_protocol::{MAX_REQUEST_BYTES, Request};
+use veil_service::{
+    VeilService,
+    protocol::{self, Output, Payload},
+};
 use zeroize::{Zeroize, Zeroizing};
 
 /// kind：0 为 JSON，1 为 UTF-8 错误，2 为文件二进制，3 为不稳定的文件二进制，4 为不稳定的导出结果。
 /// 所有返回缓冲区均由 veil_buffer_free 释放，调用方不可自行 free。
-/// 业务定位：Rust 与 Swift 之间唯一的数据交换容器——一段带类型的字节缓冲。
+/// 业务定位：原生 C 接口返回一段带类型的字节缓冲。
 /// 数据说明：data 指向本库在 Rust 堆上分配的缓冲区；length 为其字节数；
 /// kind 标识内容形态（见上方 0~4 的含义），Swift 按 kind 决定如何解析。
 #[repr(C)]
@@ -75,315 +81,24 @@ impl VeilBuffer {
     }
 }
 
-/// 不派生 Debug，避免密码进入调试日志。
-/// 业务定位：Swift 发来请求的完整描述——serde 按 `operation` 字段（snake_case）
-/// 把 JSON 请求分派到对应变体，未知字段一律拒绝（deny_unknown_fields）。
-/// 使用场景：仅由 veil_client_call 解析一次，随后在 execute 中翻译成
-/// veil-service 的 ServiceRequest。
-#[derive(Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-enum Request {
-    /// 列出全部空间（保险箱）及其容器。
-    ListSpaces,
-    /// 列出最近使用过的容器。
-    ListRecents,
-    /// 新建空间：name 为空间名，path 为可选的显式存储位置。
-    CreateSpace {
-        /// 展示名称或新目录单级名称，由对应服务入口校验。
-        name: String,
-        /// 可选空间本地目录；None由服务创建默认位置。
-        path: Option<std::path::PathBuf>,
-    },
-    /// 删除空间并递归删除其中的容器与文件。
-    DeleteSpace {
-        /// 要物理删除的空间稳定ID，精确匹配，不按名称解析。
-        id: String,
-    },
-    /// 仅删除当前不可用空间的本机记录；此请求不把磁盘目录送废纸篓，也不物理删除目录。
-    DeleteSpaceRecord {
-        /// 要移除本机记录的不可用空间ID。
-        id: String,
-    },
-    /// 删除容器及其中的文件。
-    DeleteContainer {
-        /// 要删除的容器稳定UUID，不需在此请求中提供密码。
-        id: String,
-    },
-    /// 在指定空间新建容器：password 即容器的主密码。
-    CreateContainer {
-        /// 目标空间ID或名称，由服务选择并验证。
-        space: String,
-        /// 展示名称或新目录单级名称，由对应服务入口校验。
-        name: String,
-        /// 数据库或备份包密码，成功打开后会话可能继续持有受保护副本。
-        password: String,
-    },
-    /// 打开现有容器目录并解锁；path不是.veil备份包文件，password为数据库密码。
-    OpenContainer {
-        /// 本地已存在的容器目录路径，包含veil.db与密文。
-        path: String,
-        /// 数据库或备份包密码，成功打开后会话可能继续持有受保护副本。
-        password: String,
-    },
-    /// 导入 .veil 打包文件到指定空间：password 为包的密码。
-    ImportPackage {
-        /// 本地.veil备份包文件路径。
-        path: String,
-        /// 目标空间ID或名称，由服务选择并验证。
-        space: String,
-        /// 数据库或备份包密码，成功打开后会话可能继续持有受保护副本。
-        password: String,
-    },
-    /// 重新加载当前容器的目录状态。
-    Refresh,
-    /// 清除主会话并释放其密码包装/生命周期锁；在途快照仍可能持有密码副本。
-    Lock,
-    /// 一次性导入一批文件：sources 为源路径列表，directory 为目标目录。
-    ImportFiles {
-        /// 本地来源路径列表，每项一个文件/目录；扫描处理每项并生成逐文件任务。
-        sources: Vec<String>,
-        /// 容器内部父目录逻辑路径，空串表示根目录，不是本地磁盘目录。
-        directory: String,
-    },
-    /// 流式导入（长任务版）：边扫描边导入，进度经 veil_client_progress 查询。
-    StreamImportFiles {
-        /// 本地来源路径列表，每项一个文件/目录；扫描处理每项并生成逐文件任务。
-        sources: Vec<String>,
-        /// 容器内部父目录逻辑路径，空串表示根目录，不是本地磁盘目录。
-        directory: String,
-    },
-    /// 在当前目录下新建子目录。
-    CreateDirectory {
-        /// 容器内部父目录逻辑路径，空串表示根目录，不是本地磁盘目录。
-        directory: String,
-        /// 展示名称或新目录单级名称，由对应服务入口校验。
-        name: String,
-    },
-    /// 查询流式导入期间产生的同名冲突批次。
-    PollImportConflicts,
-    /// 提交对一批导入冲突的处置决定（覆盖/跳过）。
-    ResolveImportConflicts {
-        /// poll_import_conflicts返回的批次token，须仍为当前待决批次。
-        id: String,
-        /// 当前冲突批次的完整决定列表；每项含target与skip/overwrite，服务校验匹配和完整性。
-        resolutions: Vec<veil_service::session::SessionImportResolution>,
-    },
-    /// 读取文件内容用于预览。
-    PreviewFile {
-        /// 容器内部文件/目录路径，用于预览、单文件导出或删除。
-        name: String,
-    },
-    /// 一次性导出文件到目标路径。
-    ExportFile {
-        /// 容器内部文件/目录路径，用于预览、单文件导出或删除。
-        name: String,
-        /// 外部输出位置，单文件为精确文件路径，多项/包依对应业务规则解释。
-        destination: String,
-    },
-    /// 流式导出（长任务版）：names 为要导出的文件列表。
-    StreamExportFiles {
-        /// 容器内部导出选择列表，每项一个文件或目录，可折叠重复后代选择。
-        names: Vec<String>,
-        /// 外部输出位置，单文件为精确文件路径，多项/包依对应业务规则解释。
-        destination: String,
-    },
-    /// 查询流式导出期间产生的冲突批次。
-    PollExportConflicts,
-    /// 提交对一批导出冲突的处置决定。
-    ResolveExportConflicts {
-        /// poll_export_conflicts返回的批次token，须仍为当前待决批次。
-        id: String,
-        /// 当前冲突批次的完整决定列表；每项含target与skip/overwrite，服务校验匹配和完整性。
-        resolutions: Vec<veil_service::session::SessionImportResolution>,
-    },
-    /// 把当前会话容器打包为.veil，非整个空间所有容器。
-    ExportPackage {
-        /// 外部输出位置，单文件为精确文件路径，多项/包依对应业务规则解释。
-        destination: String,
-    },
-    /// 删除当前目录中的文件或目录。
-    RemovePath {
-        /// 容器内部文件/目录路径，用于预览、单文件导出或删除。
-        name: String,
-    },
-    /// 读取用户偏好设置。
-    GetPreference {
-        /// 设置键名，服务按用户偏好或系统展示白名单处理。
-        key: String,
-    },
-    /// 写入用户偏好：value为JSON，具体键、类型和值域由服务校验。
-    SetPreference {
-        /// 设置键名，服务按用户偏好或系统展示白名单处理。
-        key: String,
-        /// 对应用户偏好的JSON值，具体类型与范围按key校验。
-        value: serde_json::Value,
-    },
-    /// 设置页展示用的系统配置（只读白名单）。
-    GetSystemSetting {
-        /// 设置键名，服务按用户偏好或系统展示白名单处理。
-        key: String,
-    },
-    /// 设置页切换默认空间；业务校验仍在 veil-service。
-    SetDefaultSpace {
-        /// 已登记的目标默认空间ID。
-        id: String,
-    },
-    /// 免密时长；只保存秒数到 app.db，密码仍由应用层保存在内存中。
-    SetUnlockCache {
-        /// 设置的秒数，允许范围由服务对应偏好键校验。
-        seconds: u64,
-    },
-    /// 设置流式导入的自动提交间隔（秒）。
-    SetImportCommitInterval {
-        /// 设置的秒数，允许范围由服务对应偏好键校验。
-        seconds: u64,
-    },
-    /// 设置流式导入达到多少文件后自动提交一次。
-    SetImportCommitCount {
-        /// 每批提交文件数量阈值，服务校验正值及上限。
-        count: u64,
-    },
-}
-
-/// 把原生JSON请求翻译成公共服务请求并编码响应。
-/// 入参：service（&VeilService）为客户端共享服务；request（Request）为已反序列化的按值请求。
-/// 返回值：成功返回VeilBuffer；服务或编码失败为Err(String)。
-/// 异常：不在本函数捕获panic，由veil_client_call外层处理可展开panic。
-/// 注意事项：同步长任务会等待；设置分支借用本地字符串/JSON立即执行后返回。创建/打开会话可保留密码，函数结束不代表敏感副本全部销毁。
+/// 复用公共请求分发，仅把业务结果转换为历史 C ABI 缓冲。
+/// 入参：service 为 Swift 持有的服务；request 为按 operation 解码的请求。
+/// 返回值：JSON 为 kind 0，原生预览为 2/3，不稳定单文件导出为 4。
+/// 异常：业务错误保留原显示文本，序列化失败记录固定诊断，panic 由调用入口处理。
+/// 注意事项：稳定性标记独立于数据长度；所有成功返回的缓冲仍由调用方显式归还。
 fn execute(service: &VeilService, request: Request) -> Result<VeilBuffer, String> {
-    let request = match request {
-        Request::ListSpaces => ServiceRequest::ListSpaces,
-        Request::ListRecents => ServiceRequest::ListRecents,
-        Request::CreateSpace { name, path } => ServiceRequest::CreateSpace { name, path },
-        Request::DeleteSpace { id } => ServiceRequest::DeleteSpace { id },
-        Request::DeleteSpaceRecord { id } => ServiceRequest::DeleteSpaceRecord { id },
-        Request::DeleteContainer { id } => ServiceRequest::DeleteContainer { id },
-        Request::CreateContainer {
-            space,
-            name,
-            password,
-        } => ServiceRequest::CreateInSpace {
-            space,
-            name,
-            password,
-        },
-        Request::OpenContainer { path, password } => {
-            ServiceRequest::OpenContainer { path, password }
+    match protocol::execute(service, request).map_err(|error| error.to_string())? {
+        Output::Preview { bytes, unstable } => {
+            Ok(VeilBuffer::new(bytes, if unstable { 3 } else { 2 }))
         }
-        Request::ImportPackage {
-            path,
-            space,
-            password,
-        } => ServiceRequest::ImportPackageInSpace {
-            path,
-            space,
-            password,
-        },
-        Request::Refresh => ServiceRequest::RefreshContainer,
-        Request::Lock => ServiceRequest::LockContainer,
-        Request::ImportFiles { sources, directory } => {
-            ServiceRequest::ImportSessionFiles { sources, directory }
-        }
-        Request::StreamImportFiles { sources, directory } => {
-            ServiceRequest::StreamSessionImport { sources, directory }
-        }
-        Request::CreateDirectory { directory, name } => {
-            ServiceRequest::CreateSessionDirectory { directory, name }
-        }
-        Request::PollImportConflicts => ServiceRequest::PollSessionImportConflicts,
-        Request::ResolveImportConflicts { id, resolutions } => {
-            ServiceRequest::ResolveSessionImportConflicts { id, resolutions }
-        }
-        Request::PreviewFile { name } => ServiceRequest::PreviewSessionFile { name },
-        Request::ExportFile { name, destination } => {
-            ServiceRequest::ExportSessionFile { name, destination }
-        }
-        Request::StreamExportFiles { names, destination } => {
-            ServiceRequest::StreamSessionExport { names, destination }
-        }
-        Request::PollExportConflicts => ServiceRequest::PollSessionExportConflicts,
-        Request::ResolveExportConflicts { id, resolutions } => {
-            ServiceRequest::ResolveSessionExportConflicts { id, resolutions }
-        }
-        Request::ExportPackage { destination } => {
-            ServiceRequest::ExportSessionPackage { destination }
-        }
-        Request::RemovePath { name } => ServiceRequest::RemoveSessionPath { name },
-        // 以下设置类请求在 service 中没有同形请求，直接内联执行后提前返回。
-        Request::GetPreference { key } => {
-            return serialize(service.execute(ServiceRequest::GetUserSetting { key: &key }));
-        }
-        Request::SetPreference { key, value } => {
-            return serialize(service.execute(ServiceRequest::SetUserSetting {
-                key: &key,
-                value: &value,
-            }));
-        }
-        Request::GetSystemSetting { key } => {
-            return serialize(service.execute(ServiceRequest::GetSystemSetting { key: &key }));
-        }
-        Request::SetDefaultSpace { id } => {
-            return serialize(service.execute(ServiceRequest::SetDefaultSpace { id: &id }));
-        }
-        // 免密时长保存为 JSON 数值型的用户设置项 unlock_cache_seconds。
-        Request::SetUnlockCache { seconds } => {
-            let value = serde_json::json!(seconds);
-            return serialize(service.execute(ServiceRequest::SetUserSetting {
-                key: "unlock_cache_seconds",
-                value: &value,
-            }));
-        }
-        // 流式导入的自动提交间隔保存为 import_commit_interval_seconds。
-        Request::SetImportCommitInterval { seconds } => {
-            let value = serde_json::json!(seconds);
-            return serialize(service.execute(ServiceRequest::SetUserSetting {
-                key: "import_commit_interval_seconds",
-                value: &value,
-            }));
-        }
-        // 流式导入的自动提交文件数保存为 import_commit_count。
-        Request::SetImportCommitCount { count } => {
-            let value = serde_json::json!(count);
-            return serialize(service.execute(ServiceRequest::SetUserSetting {
-                key: "import_commit_count",
-                value: &value,
-            }));
-        }
-    };
-    serialize(service.execute(request))
-}
-
-/// 将桥接支持的服务结果编码为约定载荷类型。
-/// 入参：result（`Result<ServiceResponse,ServiceError>`）为服务结果，取得所有权。
-/// 返回值：JSON支持项kind0；预览kind2/3；不稳定导出kind4空载荷；Done/Locked为JSON null；服务失败为Err文本。
-/// 异常：编码失败或不支持响应记固定诊断并Err(String)。
-/// 注意事项：不覆盖所有ServiceResponse变体；只保留错误Display文本而不传Rust链结构，但正文仍可能含业务详情。返回内存须显式归还。
-fn serialize(
-    result: Result<ServiceResponse, veil_service::ServiceError>,
-) -> Result<VeilBuffer, String> {
-    let response = result.map_err(|error| error.to_string())?;
-    let data = match response {
-        ServiceResponse::Container(value) => serde_json::to_vec(&value),
-        ServiceResponse::ImportConflicts(value) => serde_json::to_vec(&value),
-        ServiceResponse::Spaces(value) => serde_json::to_vec(&value),
-        ServiceResponse::Recents(value) => serde_json::to_vec(&value),
-        ServiceResponse::Setting(value) => serde_json::to_vec(&value),
-        // 文件预览：稳定/不稳定两种 kind，Swift 用 kind==3 标记“结果可能过期”。
-        ServiceResponse::Preview(bytes) => return Ok(VeilBuffer::new(bytes, 2)),
-        ServiceResponse::PreviewUnstable(bytes) => return Ok(VeilBuffer::new(bytes, 3)),
-        ServiceResponse::ExportUnstable => return Ok(VeilBuffer::new(Vec::new(), 4)),
-        // 无返回内容的成功响应统一编码为 JSON null。
-        ServiceResponse::Done | ServiceResponse::Locked => Ok(b"null".to_vec()),
-        _ => {
-            veil_core::logging::error("bridge", "serialize", "UNSUPPORTED_RESPONSE");
-            return Err("服务返回了不支持的响应".into());
-        }
+        Output::Json(Payload::ExportUnstable) => Ok(VeilBuffer::new(Vec::new(), 4)),
+        Output::Json(data) => serde_json::to_vec(&data)
+            .map(|bytes| VeilBuffer::new(bytes, 0))
+            .map_err(|_| {
+                veil_core::logging::error("bridge", "serialize", "ENCODING_ERROR");
+                "无法编码服务响应".to_owned()
+            }),
     }
-    .map_err(|_| {
-        veil_core::logging::error("bridge", "serialize", "ENCODING_ERROR");
-        "无法编码服务响应".to_owned()
-    })?;
-    Ok(VeilBuffer::new(data, 0))
 }
 
 /// 为后续本机应用库配置原生客户端沙盒目录。
@@ -568,12 +283,12 @@ enum BridgeLogCode {
 /// client须来自本库且存活至返回；data须指向至少length字节稳定可读内存，复制期间不能改写/释放；不能与client_free竞争。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn veil_client_call(
-    client: *mut VeilService,
+    client: *mut VeilService, // *mut是Rust 的可变裸指针，就是一个指向 VeilService 的内存地址，客户端传递内存地址
     data: *const u8, //
     length: usize, // 传给 Rust 的 JSON 请求的字节数。
 ) -> VeilBuffer {
     // 校验传递给veil_client_call的请求
-    if client.is_null() || data.is_null() || length == 0 || length > 1024 * 1024 {
+    if client.is_null() || data.is_null() || length == 0 || length > MAX_REQUEST_BYTES {
         veil_core::logging::error("bridge", "call", BridgeLogCode::InvalidArguments.into());
         return VeilBuffer::error("请求参数无效");
     }
@@ -626,6 +341,7 @@ pub unsafe extern "C" fn veil_buffer_free(buffer: VeilBuffer) {
 mod tests {
     use super::*;
     use std::path::Path;
+    use veil_service::ServiceRequest;
 
     /// 在测试中模拟C请求并复制结果后归还Rust载荷。
     /// 入参：client为有效测试句柄；value（serde_json::Value）为请求对象。

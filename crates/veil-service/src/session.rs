@@ -25,7 +25,7 @@
 //! 并把长流程（导入/导出/清理）放到后台线程与队列中执行。
 
 use crate::veil_ops::VeilManager;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use std::{
@@ -33,7 +33,9 @@ use std::{
     path::{Path, PathBuf},
 };
 use veil_core::metadata::{MetaData, generate_veil_id};
-use veil_core::protocol::{Operation, Phase};
+use veil_core::protocol::Operation;
+#[cfg(test)]
+use veil_core::protocol::Phase;
 use zeroize::Zeroizing;
 
 /// 接收来自命令行、桌面端或移动端的业务请求。
@@ -48,7 +50,8 @@ use zeroize::Zeroizing;
 /// 5. 流式导出冲突队列注册表（同上，导出专用）；
 /// 6. 当前会话持有的容器生命周期共享锁句柄（防容器被删除流程并发移除）；
 /// 7. 物理删除队列：删除文件后把失去引用的密文文件排入，后台统一删除；
-/// 8. 垃圾清理队列：批量触发 veil.db 中的失效密文清理（后台线程消费）。
+/// 8. 垃圾清理队列：批量触发 veil.db 中的失效密文清理（后台线程消费）；
+/// 9. 命令行定位句柄或单次提交计划，令牌在本实例内核验。
 #[derive(Clone)]
 pub struct VeilService(
     Arc<Mutex<Option<Session>>>,
@@ -60,7 +63,11 @@ pub struct VeilService(
     Arc<Mutex<Option<Vec<std::fs::File>>>>,
     Arc<crate::deletion_queue::PhysicalDeletionQueue>,
     Arc<GarbageCollectionQueue>,
+    // 命令准备结果只在当前服务实例有效；替换或提交后旧令牌失效。
+    Arc<Mutex<Option<(String, command::Plan)>>>,
 );
+
+mod command;
 
 impl Default for VeilService {
     /// 创建未解锁的服务状态，并启动物理删除及垃圾清理后台消费者。
@@ -81,6 +88,7 @@ impl Default for VeilService {
             Default::default(),
             Default::default(),
             Arc::new(GarbageCollectionQueue::new(session)),
+            Default::default(),
         )
     }
 }
@@ -122,26 +130,8 @@ impl Drop for StreamingImportRegistration<'_> {
     }
 }
 
-/// 会话层导入/导出冲突的用户决策动作：跳过或覆盖（中止通过整体取消表达）。
-/// 序列化为小写蛇形（"skip"/"overwrite"），与客户端 JSON 协议一致。
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionImportAction {
-    /// 跳过该目标文件（保留占用者）。
-    Skip,
-    /// 覆盖目标文件（提交时仍会校验版本）。
-    Overwrite,
-}
-
-/// 一条冲突的最终决议：目标路径 + 动作。客户端把整批决议一次性提交回来。
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionImportResolution {
-    /// 冲突批次中的目标路径。
-    pub target: String,
-    /// 用户对该目标的决定。
-    pub action: SessionImportAction,
-}
+// 保留原会话模块的公开类型路径，命令行、管线和原生客户端共用同一份协议定义。
+pub use veil_protocol::{SessionImportAction, SessionImportResolution};
 
 /// 导入任务的去重键：相同容器 + 相同来源路径集合 + 相同目标目录视为重复任务。
 /// 注意只比较「用户选择的路径」，不比较文件内容——内容变化不改变任务身份。
@@ -722,6 +712,91 @@ impl ServiceError {
             }
             Self::Import(crate::import::ImportError::SourceNotFound(_)) => Some(Level::Warn),
             _ => Some(Level::Error),
+        }
+    }
+
+    /// 为命令行的本地化错误模板提取路径参数。
+    /// 入参：self 为业务失败；返回值：仅明确的路径类失败携带对应路径。
+    /// 异常：无；注意事项：仅供已认证的命令请求使用，不能将整个错误链或密码写回响应。
+    pub fn command_path(&self) -> Option<String> {
+        use crate::{import::ImportError as I, workflow::WorkflowError as W};
+        let path = match self {
+            Self::Workflow(
+                W::InvalidLinkExtension(p)
+                | W::LinkExists(p)
+                | W::ContainerExists(p)
+                | W::DedicatedNotEmpty(p)
+                | W::PackageNotFound(p)
+                | W::UnpackDirectoryExists(p)
+                | W::UnpackInvalidLinkExtension(p)
+                | W::LinkInvalidExtension(p)
+                | W::PackOutputExists(p)
+                | W::CreateFailed { directory: p, .. }
+                | W::LinkRegistrationFailed { path: p, .. },
+            )
+            | Self::Import(
+                I::SourceNotFound(p) | I::NotFile(p) | I::DirectoryRead { path: p, .. },
+            ) => p,
+            Self::Import(I::InvalidDestination(path)) => return Some(path.clone()),
+            _ => return None,
+        };
+        Some(path.display().to_string())
+    }
+
+    /// 提供客户端可以直接展示的业务提示；仅选择已知静态说明，不透传底层错误文本。
+    /// 入参：self 是服务错误；返回值：不含调用参数和文件内容的提示；异常：无。
+    /// 注意事项：密码错误和数据损坏不能总是区分，提交结果不确定时必须先核对状态。
+    pub fn protocol_message(&self) -> &'static str {
+        use veil_core::error::VeilError as E;
+        if let Self::Core(E::WorkError(message)) = self {
+            // 仅允许不含路径和插值参数的固定业务提示。其他 WorkError 可能带底层错误链。
+            const PUBLIC_MESSAGES: &[&str] = &[
+                "此目录已用于其他空间，请选择其他目录",
+                "不能把目录移动到自身或子目录",
+                "空间名称无效",
+                "空间名称已存在",
+                "空间目录不可用",
+                "空间目录必须是绝对路径",
+                "空间不存在或名称不唯一",
+                "请选择文件夹作为空间目录",
+                "空间当前不可用，请检查空间目录或重新挂载外置磁盘",
+                "空间当前不可用，不能删除磁盘文件；可选择删除空间记录",
+                "空间仍可访问，请使用删除空间以同时删除磁盘文件",
+                "拒绝删除文件系统根目录或包含 Veil 数据库的目录",
+                "空间中有容器正在移动，不能删除空间",
+            ];
+            if let Some(public) = PUBLIC_MESSAGES.iter().find(|text| **text == message) {
+                return public;
+            }
+        }
+        match self.protocol_code() {
+            "DECRYPTION_ERROR" => "解密失败，可能是密码错误、数据损坏或格式不受支持",
+            "FILE_ALREADY_EXISTS" | "LINK_EXISTS" | "PACK_OUTPUT_EXISTS" => "目标文件已存在",
+            "VEIL_NOT_FOUND" => "找不到指定容器",
+            "FILE_NOT_FOUND" | "SOURCE_NOT_FOUND" => "找不到指定文件",
+            "VOLUME_UNAVAILABLE" => "存储卷不可用，请检查是否已连接",
+            "LOCK_CONFLICT" => "锁冲突，请等待其他操作结束",
+            "VERSION_CONFLICT" => "文件版本冲突，请刷新后再试",
+            "COMMIT_UNCERTAIN" => "提交结果不确定，请先刷新并核对文件状态",
+            "CANCELLED" => "操作已中止",
+            "IO" => "文件读写失败，请检查路径和权限",
+            "INVALID_FORMAT" => "文件或容器格式无效",
+            "VEIL_NAME_AMBIGUOUS" => "容器名称不唯一，请使用链接或目录定位",
+            _ => "操作未完成，请检查输入及文件状态",
+        }
+    }
+
+    /// 为公共协议提供可供客户端分支处理的错误码。
+    /// 入参：self 为一次业务失败；返回值：只含固定英文标识的静态字符串。
+    /// 异常：无错误返回，沿用各业务模块的分类。
+    /// 注意事项：服务日志将核心错误合并为 CORE，协议保留取消、版本冲突及提交结果
+    /// 不确定等细分原因，避免调用方不得不解析错误文案或盲目重复写入。
+    pub fn protocol_code(&self) -> &'static str {
+        match self {
+            Self::Core(error) | Self::Workflow(crate::workflow::WorkflowError::Core(error)) => {
+                error.log_code()
+            }
+            _ => self.log_code(),
         }
     }
 
@@ -2252,7 +2327,7 @@ impl VeilService {
     /// 返回值：bool为底层unstable模式提示，当前申请SharedWrite，正常成功为false；不是截断或导出条数。
     /// 异常：目标空、未打开、占用、不支持发布、密码/锁/解密/文件/数据库错误传播。
     /// 注意事项：用Session快照完成操作，不持续持会话Mutex；单文件底层入口没有流式导出完整的父链/容器内部目标检查，调用方应提供合适位置。发布后同步失败可能已生成文件。
-    fn export_file(&self, name: &str, destination: &str) -> Result<bool, ServiceError> {
+    pub(crate) fn export_file(&self, name: &str, destination: &str) -> Result<bool, ServiceError> {
         if destination.is_empty() {
             return Err(ServiceError::InvalidInput("请选择导出位置"));
         }

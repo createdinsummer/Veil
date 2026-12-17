@@ -54,6 +54,8 @@ pub mod link;
 pub mod operations;
 // 打包：第 2 版 .veil 加密包的流式导出与解包验证。
 pub mod package;
+// 公共协议分发：原生桥接与本机 HTTP 共用请求翻译及结果分类。
+pub mod protocol;
 // 会话：客户端请求/响应协议与 VeilService 统一入口。
 pub mod session;
 // 空间：空间目录与容器位置的业务管理。

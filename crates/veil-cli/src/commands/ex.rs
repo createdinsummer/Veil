@@ -1,5 +1,5 @@
 //! `veil ex` 子命令：通过共享流水线解密导出文件或文件夹。
-//! 所属模块：CLI明文导出。核心run连接ContainerHandle.stream_export、冲突选择及进度回调；依赖服务导出管线和终端交互，目标是有反馈地发布文件/目录并保留已发布成果。
+//! 所属模块：CLI明文导出。核心run连接本机协议导出请求、冲突选择及进度回调；依赖服务导出管线和终端交互，目标是有反馈地发布文件/目录并保留已发布成果。
 //!
 //! 业务流程：解析容器并验证密码后，按精确虚拟路径解密并写入本地输出路径；
 //! 输出路径为必填项，使用支持目录递归的共享导出流水线，同名冲突复用 add 的
@@ -7,7 +7,7 @@
 
 use crate::error::Result;
 use colored::Colorize;
-use std::path::Path;
+use veil_protocol::command::ContainerTask;
 
 /// 通过共享导出流水线解密一个选定文件或目录，终端同步处理冲突和进度。
 /// 入参：veil_name为选择器；file_name（`Option<&str>`）须Some内部路径；output（&str）为本地目标；password为可选显式密码；conflict_policy为Ask/Error/Skip/Overwrite，交互可改后续策略。
@@ -39,18 +39,14 @@ pub fn run(
     let password = password_str.expose_secret();
 
     // 复用服务层导出流水线，终端负责进度展示与冲突选择。
-    let output_path = Path::new(output);
-
-    let result = resolved
-        .stream_export(
-            file_name,
-            output_path,
-            password,
-            |conflict| super::add::decide_conflict(conflict, &mut conflict_policy),
-            super::transfer::progress,
-        )
-        .map_err(super::map_service_error)?;
-    // 跳过的文件单独汇报数量。
+    let result = resolved.transfer(
+        password,
+        ContainerTask::Export {
+            name: file_name.into(),
+            destination: output.into(),
+        },
+        &mut conflict_policy,
+    )?;
     if result.skipped_files > 0 {
         crate::outln!("已跳过 {} 个文件", result.skipped_files);
     }

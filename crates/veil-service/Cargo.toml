@@ -9,6 +9,8 @@ rust-version = "1.89"
 fault-injection = ["veil-core/fault-injection"]
 
 [dependencies]
+# 客户端公共请求模型，独立于具体传输方式。
+veil-protocol = { path = "../veil-protocol" }
 # SQLite 数据库访问；backup 特性用于打包时生成数据库一致快照。
 rusqlite = { version = "=0.38.0", features = ["backup"] }
 # 临时目录：解包/导入等流程的暂存区。

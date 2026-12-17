@@ -237,26 +237,7 @@ pub struct UnpackPlan {
     dedicated: bool,
 }
 
-/// 创建结果，供调用方展示。
-pub struct CreatedContainer {
-    /// 创建后的容器展示名称。
-    pub name: String,
-    /// 用户打开容器时使用的链接路径。
-    pub link_path: PathBuf,
-    /// 实际保存加密数据的目录。
-    pub directory: PathBuf,
-}
-/// 解包结果，供调用方展示。
-pub struct UnpackedContainer {
-    /// 导入后的容器展示名称。
-    pub name: String,
-    /// 导入后生成的链接路径。
-    pub link_path: PathBuf,
-    /// 还原出的加密容器目录。
-    pub directory: PathBuf,
-    /// 本次从包中成功还原的文件数。
-    pub file_count: usize,
-}
+pub use veil_protocol::command::{CreatedContainer, UnpackedContainer};
 
 /// 为容器选择当前目录下尚未存在的默认链接名。
 /// 入参：name（&str）为展示名；本函数不会先对首选原名做文件名清理。

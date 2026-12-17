@@ -6,7 +6,7 @@
 
 use crate::error::Result;
 use colored::Colorize;
-use veil_service::veil_ops::ContainerPathKind;
+use veil_protocol::command::ContainerPathKind;
 
 /// 检查内部路径是否存在，并展示文件/目录/缺失结果。
 /// 入参：veil_name为容器选择器；path（&str）为内部逻辑路径；password为可选显式密码。
@@ -19,7 +19,7 @@ pub fn run(veil_name: &str, path: &str, password: Option<String>) -> Result<bool
 
     use secrecy::ExposeSecret;
     let password = password_str.expose_secret();
-    let manager = super::container_client(&resolved);
+    let manager = &resolved;
     // 服务层解析显式目录树节点，返回文件、目录或缺失，不依文件路径前缀临时推断目录。
     match manager.path_kind(path, password)? {
         ContainerPathKind::File(path) => {

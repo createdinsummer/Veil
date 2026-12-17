@@ -1,0 +1,295 @@
+/// 文件作用：macOS 与 iOS 共用的本机 HTTP 客户端。服务由 Rust 在当前进程内启动，
+/// 业务只交换 JSON，文件读写由服务按本机路径完成。原生接口只交付端点和管理服务生命周期。
+/// 所属模块：客户端协议适配。LocalServer 持有凭证和连接池，ServiceClient 提供业务入口。
+/// 依赖能力：Foundation 的临时 URLSession、WebSocket 以及两个平台共用的 C 头文件。
+import Foundation
+#if os(macOS)
+import CVeilBridge
+typealias ClientProgress = TransferProgress
+#else
+typealias ClientProgress = ImportTransferProgress
+#endif
+
+/// 描述两个平台客户端的服务调用，不承载业务规则。
+/// 编码后的 JSON 与 veil-protocol 的 Request 枚举一一对应（operation 决定具体操作）。
+struct NativeRequest: Encodable, Sendable {
+    /// 操作名（snake_case）：list_spaces、open_container、stream_import_files 等。
+    var operation: String
+    /// 通用实体 id：容器/空间/冲突批次等，按具体操作取用。
+    var id: String? = nil
+    /// 冲突裁决结果列表：仅 resolve_import_conflicts / resolve_export_conflicts 使用。
+    var resolutions: [ImportResolution]? = nil
+    /// 空间 id：创建容器、导入加密备份等操作的作用域。
+    var space: String? = nil
+    /// 名称字段：创建空间/容器时的显示名，或容器内文件路径。
+    var name: String? = nil
+    /// 创建/打开/备份密码；会话可能持续持有副本，日志按规则脱敏，不能承诺调用后全部清零。
+    var password: String? = nil
+    /// 路径字段：解锁容器、导入备份等的本地文件位置。
+    var path: String? = nil
+    /// 容器内文件路径列表：流式导出时使用。
+    var names: [String]? = nil
+    /// 源文件路径列表：导入操作使用。
+    var sources: [String]? = nil
+    /// 目标目录：导入、新建文件夹时使用（"" 表示容器根目录）。
+    var directory: String? = nil
+    /// 导出目标位置：单文件导出/整容器打包时使用。
+    var destination: String? = nil
+    /// 设置项键名：get/set_preference、get_system_setting 使用。
+    var key: String? = nil
+    /// 设置项值：仅 set_preference 使用。
+    var value: PreferenceValue? = nil
+    /// 秒数：set_unlock_cache、set_import_commit_interval 使用。
+    var seconds: Int? = nil
+    /// 条数：set_import_commit_count 使用。
+    var count: Int? = nil
+}
+
+/// 用户偏好请求值：字符串或对象；经JSON编码和服务规则校验后才可写应用库。
+enum PreferenceValue: Encodable, Sendable, Equatable {
+    case string(String)
+    case map([String: String])
+
+    /// 将用户偏好编码为协议支持的JSON原始值。
+    /// 入参：encoder（Encoder）为调用方编码器；self为string或map变体。
+    /// 返回值：Void，string编码字符串，map编码字符串键/值对象。
+    /// 异常：底层单值容器编码失败向外抛出。
+    /// 注意事项：只编码，不直接保存；服务按偏好键再校验类型/范围。map每项为一个偏好子键及文本值。
+    func encode(to encoder: Encoder) throws {
+        // 用单值容器把两种情况都编码成 JSON 原始值（字符串或对象）。
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let value): try container.encode(value)
+        case .map(let value): try container.encode(value)
+        }
+    }
+}
+
+/// 仅通过进程内接口取得的本次服务地址与令牌，禁止持久化或输出到诊断日志。
+private struct Endpoint: Decodable, Sendable {
+    let address: String
+    let token: String
+}
+
+/// 成功时按调用处指定的类型解码 data，保留单文件导出的稳定性提示。
+/// 可选偏好和空冲突批次都允许 data 为 null，不能用 decodeIfPresent 判断业务成功。
+private struct Reply<Value: Decodable & Sendable>: Decodable, Sendable {
+    let data: Value
+    let unstable: Bool
+    private enum Keys: CodingKey { case status, data, unstable, message }
+
+    /// 校验协议判别字段，失败时只展示服务返回的安全提示。
+    /// 入参：decoder 为完整 HTTP 响应；返回值：当前操作的结构化响应。
+    /// 异常：业务失败抛出 service，未知状态或字段类型错误拒绝解码。
+    /// 注意事项：读取 null 时仍要求 data 键存在，不把失败响应解释成空列表。
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Keys.self)
+        switch try fields.decode(String.self, forKey: .status) {
+        case "error": throw ClientError.service(try fields.decode(String.self, forKey: .message))
+        case "ok":
+            data = try fields.decode(Value.self, forKey: .data)
+            unstable = try fields.decode(Bool.self, forKey: .unstable)
+        default: throw ClientError.invalidResponse
+        }
+    }
+}
+
+/// 仅用于无业务返回值的成功操作，要求对应的 JSON 载荷确实为 null。
+private struct Empty: Decodable, Sendable {
+    /// 检查完成标记；异常：非 null 载荷表明响应类型错误，调用方不得自动重放已执行操作。
+    init(from decoder: Decoder) throws {
+        guard try decoder.singleValueContainer().decodeNil() else { throw ClientError.invalidResponse }
+    }
+}
+
+/// WebSocket 只推送进度；任务最终结果从最初发出的 HTTP 调用取得。
+private struct NotificationFrame: Decodable {
+    let event: String
+    let data: ClientProgress
+}
+
+/// 一个对象对应一个 Rust 会话。属性初始化后不变，URLSession 支持并发，裸句柄只在析构时释放。
+private final class LocalServer: @unchecked Sendable {
+    private let pointer: OpaquePointer
+    private let endpoint: Endpoint
+    private let session: URLSession
+
+    #if os(iOS)
+    /// 进程内只配置一次 iOS 应用目录，多个服务实例各有独立会话。
+    private static let configured: Bool = {
+        let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Veil", isDirectory: true)
+        return root.path.withCString { veil_configure_app_data_dir($0) }
+    }()
+    #endif
+
+    /// 获取端点并准备不持久化的连接池。
+    /// 入参：无；返回值：完成初始化的客户端；异常：配置、启动或端点解码失败抛出错误。
+    /// 注意事项：原生缓冲只借用到解码结束，失败时也必须关闭已启动的服务。
+    init() throws {
+        #if os(iOS)
+        guard Self.configured else { throw ClientError.message("无法配置应用数据目录") }
+        #endif
+        guard let handle = veil_http_start() else { throw ClientError.service("无法启动本机服务") }
+        do {
+            let buffer = veil_http_endpoint(handle)
+            defer { veil_buffer_free(buffer) }
+            guard buffer.kind == 0, let bytes = buffer.data else { throw ClientError.invalidResponse }
+            let value = try JSONDecoder().decode(Endpoint.self, from: Data(bytes: bytes, count: buffer.length))
+            guard value.address.hasPrefix("127.0.0.1:"), UInt16(value.address.dropFirst(10)) != nil,
+                  value.token.utf8.count == 64 else { throw ClientError.invalidResponse }
+            pointer = handle
+            endpoint = value
+        } catch {
+            veil_http_stop(handle)
+            throw error
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.connectionProxyDictionary = [:]
+        config.httpMaximumConnectionsPerHost = 12
+        // 导入可能长时间等待用户裁决，不能使用普通短请求的空闲超时。
+        config.timeoutIntervalForRequest = 86400
+        config.timeoutIntervalForResource = 7 * 86400
+        session = URLSession(configuration: config)
+    }
+
+    /// 最后一次调用释放强引用后关闭连接，等待文件操作退出的工作移到后台线程。
+    /// 注意事项：句柄只能释放一次，不能与原生端点读取并发。
+    deinit {
+        session.invalidateAndCancel()
+        let address = UInt(bitPattern: pointer)
+        DispatchQueue.global(qos: .utility).async { veil_http_stop(OpaquePointer(bitPattern: address)) }
+    }
+
+    /// 构造仅向已绑定回环端点发出的请求。
+    /// 入参：events 为 true 表示订阅；返回值：带 Bearer 头的请求；异常：地址无效时拒绝调用。
+    /// 注意事项：口令和令牌不放入 URL，所有命令均走 POST。
+    private func request(events: Bool) throws -> URLRequest {
+        let path = events ? "ws://\(endpoint.address)/v1/events" : "http://\(endpoint.address)/v1/call"
+        guard let url = URL(string: path) else { throw ClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer " + endpoint.token, forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    /// 执行一次独立的业务请求，避免阻塞界面或占住 actor 等待冲突决议。
+    /// 入参：command 为公共请求，Value 为预期响应类型；返回值：解码后的成功载荷与稳定性标记。
+    /// 异常：网络、服务和解码错误原样上抛；不自动重试可能已提交的写操作。
+    /// 注意事项：保持端点和文件授权至原始请求返回，清零只覆盖当前编码缓冲。
+    func call<Value: Decodable & Sendable>(_ command: NativeRequest, as: Value.Type) async throws -> Reply<Value> {
+        defer { withExtendedLifetime(self) {} }
+        var input = try JSONEncoder().encode(command)
+        defer { input.resetBytes(in: 0..<input.count) }
+        var call = try request(events: false)
+        call.httpMethod = "POST"
+        call.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        call.httpBody = input
+        let (data, response) = try await session.data(for: call)
+        let reply = try JSONDecoder().decode(Reply<Value>.self, from: data)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw ClientError.invalidResponse }
+        return reply
+    }
+
+    /// 订阅单次传输期间的进度变化。连接中断后改用同一端点的快照查询。
+    /// 入参：continuation 为界面消费端；返回值：消费端取消时结束。
+    /// 异常：握手、接收或帧格式失败时降级轮询；停止订阅不会取消业务。
+    /// 注意事项：只保留最新一帧，客户端调用取消或完成时再单独查询最终进度。
+    func subscribe(_ continuation: AsyncStream<ClientProgress>.Continuation) async {
+        defer { continuation.finish() }
+        do {
+            let socket = session.webSocketTask(with: try request(events: true))
+            socket.resume()
+            defer { socket.cancel(with: .normalClosure, reason: nil) }
+            try await withTaskCancellationHandler {
+                while !Task.isCancelled {
+                    guard case .string(let text) = try await socket.receive() else { throw ClientError.invalidResponse }
+                    let frame = try JSONDecoder().decode(NotificationFrame.self, from: Data(text.utf8))
+                    if frame.event == "progress" { continuation.yield(frame.data) }
+                }
+            } onCancel: { socket.cancel(with: .goingAway, reason: nil) }
+        } catch {
+            while !Task.isCancelled {
+                if let reply = try? await call(NativeRequest(operation: "transfer_progress"), as: ClientProgress.self) {
+                    continuation.yield(reply.data)
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+    }
+}
+
+/// 两端共用的业务客户端。长请求与查询可以并发，实例之间不共享已解锁容器。
+actor ServiceClient {
+    private let server = Result { try LocalServer() }
+
+    /// 发送业务指令，隔离界面 Task 的取消，防止提前撤销仍在使用的文件授权。
+    /// 入参：request 为业务命令；type 为 data 的目标类型；返回值：成功响应。
+    /// 异常：初始化、传输或业务失败交 AppLog 处理。取消文件传输需显式发送 cancel_transfer。
+    private func perform<T: Decodable & Sendable>(_ request: NativeRequest, as type: T.Type) async throws -> Reply<T> {
+        do {
+            let transport = try server.get()
+            return try await Task.detached { try await transport.call(request, as: type) }.value
+        } catch { throw AppLog.recorded(error) }
+    }
+
+    /// 读取指定类型的响应，支持可选设置与暂时没有待决冲突的 null。
+    /// 入参：request 和目标类型；返回值：业务数据；异常：响应字段不匹配时抛出解码错误。
+    func json<T: Decodable & Sendable>(_ request: NativeRequest, as type: T.Type = T.self) async throws -> T {
+        try await perform(request, as: type).data
+    }
+
+    /// 执行无返回值操作；失败上抛，需要导出稳定性标记时使用 exportWithStatus。
+    func execute(_ request: NativeRequest) async throws {
+        _ = try await perform(request, as: Empty.self)
+    }
+
+    /// 读取单份进度快照，查询失败返回 nil；空闲时仍有快照。
+    func transferProgress() async -> ClientProgress? {
+        try? await json(NativeRequest(operation: "transfer_progress"))
+    }
+
+    /// 请求协作取消，只有首次受理返回 true，不撤销已提交的文件。
+    func cancelTransfer() async -> Bool {
+        (try? await json(NativeRequest(operation: "cancel_transfer"))) ?? false
+    }
+
+    /// 返回可随界面任务取消的订阅，每个订阅独占一个 WebSocket。
+    /// 注意事项：使用者结束遍历会取消接收任务；启动失败产生空流，业务调用仍会报告错误。
+    nonisolated func progressUpdates() -> AsyncStream<ClientProgress> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            guard let transport = try? server.get() else { continuation.finish(); return }
+            let reader = Task { await transport.subscribe(continuation) }
+            continuation.onTermination = { _ in reader.cancel() }
+        }
+    }
+
+    /// 将单文件导出到尚不存在的本机路径。
+    /// 入参：name 为内部路径，destination 为本机路径；preview 临时预览不占用传输槽。返回值：true 提示未取得稳定读取保证。
+    /// 异常：解密、目标冲突或传输失败上抛，调用方负责临时副本清理。
+    func exportWithStatus(name: String, destination: String, preview: Bool = false) async throws -> Bool {
+        try await perform(NativeRequest(operation: preview ? "export_preview" : "export_file", name: name, destination: destination), as: Empty.self).unstable
+    }
+}
+
+extension AppLog {
+    /// 让服务在私有临时目录生成日志快照，供两端的系统保存面板使用。
+    /// - Parameters: client 为当前实例，复用其认证端点。
+    /// - Returns: 从本机文件读取的日志 JSON，HTTP 响应只包含完成状态。
+    /// - Throws: 临时目录创建、服务导出或文件读取失败时上抛。
+    /// - 注意事项: 无论是否成功都尝试清理本次目录。记录与刷新仍可在网络不可用时使用。
+    static func export(using client: ServiceClient) async throws -> Data {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("veil-logs-" + UUID().uuidString, isDirectory: true)
+        var attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+        #if os(iOS)
+        attributes[.protectionKey] = FileProtectionType.complete
+        #endif
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: attributes)
+        defer { AppLog.attempt { try FileManager.default.removeItem(at: directory) } }
+        let url = directory.appendingPathComponent("logs.json")
+        try await client.execute(NativeRequest(operation: "export_logs", destination: url.path))
+        return try Data(contentsOf: url)
+    }
+}

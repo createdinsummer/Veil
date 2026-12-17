@@ -16,7 +16,7 @@
 ///   TransferDiagnostics（失败诊断）、OpenWithRules（默认应用登记）。
 /// 整体业务目标：编排服务与界面，免密密码仅存内存但过期为按需检查，不保证定时擦除。
 ///   锁定清主会话并尽力清临时文件，自动锁定默认保留免密缓存，不能承诺销毁全部副本；
-///   传输通过冲突裁决、进度轮询和协作取消提供反馈。
+///   传输通过冲突裁决、进度订阅和协作取消提供反馈。
 /// ============================================================================
 import AppKit
 import Foundation
@@ -173,7 +173,7 @@ final class AppStore: ObservableObject {
     /// 入参：无，使用当前container、时长和对应缓存。
     /// 返回值：Void，无容器/缓存或关闭则跳过，否则将截止设为现在加时长。
     /// 异常：不抛错。
-    /// 注意事项：不是按Rust续租成功回执顺延，而由本地进度轮询触发；不会自动创建缺失条目，也不触发密码验证。
+    /// 注意事项：不是按Rust续租成功回执顺延，而由本机进度通知触发；不会自动创建缺失条目，也不触发密码验证。
     private func extendUnlockCacheForActiveTransfer() {
         guard unlockCacheSeconds > 0, let id = container?.id,
             let entry = unlockedPasswords[id]
@@ -292,22 +292,24 @@ final class AppStore: ObservableObject {
         catch { AppLog.capture(error); if ticket == generation { self.error = error.localizedDescription } }
     }
 
-    /// 为一次长传输建立标题、轮询状态并在失败时生成诊断。
+    /// 为一次长传输建立标题、订阅状态并在失败时生成诊断。
     /// 入参：title（String）为展示标题；operation（TransferOperation）为过滤方向；work（async throws -> T）为真正传输。
     /// 返回值：T为work结果。
     /// 异常：失败设置lastTransferError；未观察到cancelRequested且描述不含“已中止”才写诊断，随后经AppLog.recorded抛出。
-    /// 注意事项：每250ms轮询非固定响应上限；导入刷新节流至少2秒，并满足新增512项或已隔10秒。进度赋值/标题清理未统一查generation；defer取消轮询不取消work或撤销文件。
+    /// 注意事项：进度优先订阅，失联后每250ms查询；导入刷新节流至少2秒，并满足新增512项或已隔10秒。进度赋值前核对会话代次，defer取消订阅不取消work或撤销文件。
     private func withTransferProgress<T>(_ title: String, operation: TransferOperation, work: () async throws -> T) async throws -> T {
         transferTitle = title
         transferProgress = nil
         lastTransferError = nil
         lastTransferFailure = nil
-        // 轮询任务：每 250ms 读一次进度；导入中按节流条件顺带刷新容器视图。
+        // 订阅任务：接收进度变化；导入中按节流条件顺带刷新容器视图。
+        let transferTicket = generation
         let poll = Task { @MainActor in
             var lastRefreshedCompleted: UInt64 = 0
             var lastContainerRefresh = Date.distantPast
-            while !Task.isCancelled {
-                if let progress = client.transferProgress(), progress.operationKind == operation,
+            for await progress in client.progressUpdates() {
+                guard transferTicket == generation, !Task.isCancelled else { break }
+                if progress.operationKind == operation,
                    progress.phaseKind?.isActive == true {
                     transferProgress = progress
                     // 任务仍在推进：顺延免密缓存，避免长任务结束后密码已过期。
@@ -322,20 +324,19 @@ final class AppStore: ObservableObject {
                        minimumDelayElapsed, (enoughProgress || maximumDelayReached) {
                         lastContainerRefresh = now
                         let ticket = generation
-                        if let view: ContainerSnapshot = try? await client.json(NativeRequest(operation: "refresh")), ticket == generation {
+                        if let view: ContainerSnapshot = try? await client.json(NativeRequest(operation: "refresh")), ticket == generation, !Task.isCancelled {
                             container = view
                             lastRefreshedCompleted = progress.completedFiles
                         }
                     }
                 }
-                try? await Task.sleep(for: .milliseconds(250))
             }
         }
         defer { poll.cancel(); transferTitle = nil; transferProgress = nil }
         do { return try await work() }
         catch {
             lastTransferError = error.localizedDescription
-            let failureProgress = client.transferProgress() ?? transferProgress
+            let failureProgress = await client.transferProgress() ?? transferProgress
             // 用户主动取消（或已请求取消）不算故障，不生成诊断记录。
             if failureProgress?.cancelRequested != true,
                !error.localizedDescription.localizedCaseInsensitiveContains("已中止") {
@@ -361,9 +362,9 @@ final class AppStore: ObservableObject {
     /// 返回值：Void，成功设notice，失败设error。
     /// 异常：写入/读取错误捕获记录。
     /// 注意事项：Data.write(.atomic)可替换已有目标，不是排他创建；不追加安全净化历史正文，也不提供断电持久保证。
-    func exportErrorLogs(to url: URL) {
+    func exportErrorLogs(to url: URL) async {
         do {
-            try AppLog.export().write(to: url, options: .atomic)
+            try await AppLog.export(using: client).write(to: url, options: .atomic)
             notice = "错误日志已导出，可附在反馈中。"
         } catch {
             AppLog.capture(error)
@@ -391,9 +392,11 @@ final class AppStore: ObservableObject {
     /// 返回值：Void，未受理则不改界面。
     /// 异常：不抛错。
     /// 注意事项：不是等待取消完成，不回滚已提交文件；失败/no active/已取消均可不受理。
-    func cancelTransfer() {
-        guard client.cancelTransfer() else { return }
-        transferProgress = client.transferProgress()
+    func cancelTransfer() async {
+        let ticket = generation
+        guard await client.cancelTransfer(), let snapshot = await client.transferProgress(),
+              ticket == generation, transferTitle != nil else { return }
+        transferProgress = snapshot
     }
 
     /// 分次读取空间与最近记录，并修正无效空间选择。
@@ -454,7 +457,6 @@ final class AppStore: ObservableObject {
     func lock(forgetPassword: Bool = false) async -> Bool {
         // 递增代次，只有后续显式比较ticket的旧结果才会停止写回。
         generation &+= 1
-        _ = client.cancelTransfer()
         completeImportReview(nil)
         container = nil
         form = nil
@@ -466,6 +468,7 @@ final class AppStore: ObservableObject {
         if forgetPassword { unlockedPasswords.removeAll() }
         pendingOperations += 1
         defer { pendingOperations -= 1 }
+        _ = await client.cancelTransfer()
         do {
             try await client.execute(NativeRequest(operation: "lock"))
             return true
@@ -939,10 +942,10 @@ final class AppStore: ObservableObject {
                             stickyAction: action)
                     } else {
                         // 弹窗裁决；用户中止（返回 nil）则取消整个传输。
-                        guard let reviewed = await reviewImport(batch), ticket == generation,
-                            !Task.isCancelled
-                        else {
-                            _ = client.cancelTransfer()
+                        let reviewed = await reviewImport(batch)
+                        guard ticket == generation, !Task.isCancelled else { return }
+                        guard let reviewed else {
+                            _ = await client.cancelTransfer()
                             return
                         }
                         outcome = reviewed
@@ -959,7 +962,7 @@ final class AppStore: ObservableObject {
                     }
                     guard let resolutions = outcome.resolutions else {
                         // 用户中止本批：取消传输。
-                        _ = client.cancelTransfer()
+                        _ = await client.cancelTransfer()
                         return
                     }
                     try await client.execute(NativeRequest(operation: exporting ? "resolve_export_conflicts" : "resolve_import_conflicts", id: batch.id, resolutions: resolutions))
@@ -969,7 +972,7 @@ final class AppStore: ObservableObject {
             } catch { AppLog.capture(error);
                 if ticket == generation, !Task.isCancelled {
                     self.error = error.localizedDescription
-                    _ = client.cancelTransfer()
+                    _ = await client.cancelTransfer()
                 }
                 return
             }
@@ -977,7 +980,7 @@ final class AppStore: ObservableObject {
         }
     }
 
-    /// 向当前目录/根目录流式导入全部来源，并轮询审核和进度。
+    /// 向当前目录/根目录流式导入全部来源，并轮询冲突、订阅进度。
     /// 入参：urls（[URL]）每项本地文件或目录，非空且需有container。
     /// 返回值：Void，成功写快照，取消可只显示保留成果提示。
     /// 异常：普通失败尽力刷新已提交文件后交perform显示。
@@ -998,11 +1001,11 @@ final class AppStore: ObservableObject {
                     let view: ContainerSnapshot = try await self.client.json(NativeRequest(operation: "stream_import_files", sources: urls.map(\.path), directory: destination))
                     guard ticket == self.generation else { return }
                     self.container = view
-                    if let progress = self.client.transferProgress() {
+                    if let progress = await self.client.transferProgress(), ticket == self.generation {
                         self.notice = "已完成 \(progress.completedFiles) 个文件，跳过 \(progress.skippedFiles) 个文件"
                     }
                 } catch {
-                    let progress = self.client.transferProgress()
+                    let progress = await self.client.transferProgress()
                     // 失败后尽力刷新一次目录，展示已入库的部分文件。
                     if ticket == self.generation,
                        let refreshed: ContainerSnapshot = try? await self.client.json(NativeRequest(operation: "refresh")), ticket == self.generation { self.container = refreshed }
@@ -1100,8 +1103,8 @@ final class AppStore: ObservableObject {
                     attributes: [.posixPermissions: 0o700]
                 )
                 let url = folder.appendingPathComponent(file.leafName)
-                // 服务层把解密结果写入该 URL（kind=4 时内容仍可能变化）。
-                let unstable = try await self.client.exportWithStatus(name: file.name, destination: url.path)
+                // 服务层把解密结果写入该 URL（unstable 为 true 时内容仍可能变化）。
+                let unstable = try await self.client.exportWithStatus(name: file.name, destination: url.path, preview: true)
                 guard ticket == self.generation else {
                     // 会话已变化（例如锁定）：清掉刚解密的文件。
                     AppLog.attempt({ try FileManager.default.removeItem(at: folder) })
@@ -1337,7 +1340,7 @@ final class AppStore: ObservableObject {
                     at: folder, withIntermediateDirectories: false,
                     attributes: [.posixPermissions: 0o700])
                 let url = folder.appendingPathComponent(file.leafName)
-                _ = try await self.client.exportWithStatus(name: file.name, destination: url.path)
+                _ = try await self.client.exportWithStatus(name: file.name, destination: url.path, preview: true)
                 guard ticket == self.generation else {
                     AppLog.attempt({ try FileManager.default.removeItem(at: folder) })
                     return
@@ -1529,7 +1532,7 @@ final class AppStore: ObservableObject {
         await exportPaths([path], to: url)
     }
 
-    /// 配套冲突/进度轮询执行流式导出，并反馈完成/跳过数。
+    /// 配套冲突轮询与进度订阅执行流式导出，并反馈完成/跳过数。
     /// 入参：names（[String]）每项内部文件/目录；url（URL）为精确文件或多项外部目录目标。
     /// 返回值：Void，已busy被perform忽略，取消可温和提示。
     /// 异常：其他错误由perform捕获。
@@ -1546,13 +1549,13 @@ final class AppStore: ObservableObject {
                 }
             } catch {
                 // 用户主动中止：提示已保留已导出的文件，不算错误。
-                if ticket == self.generation, self.client.transferProgress()?.phaseKind == .cancelled {
+                if await self.client.transferProgress()?.phaseKind == .cancelled, ticket == self.generation {
                     self.notice = "导出已中止，已导出的文件已保留"
                     return
                 }
                 throw AppLog.recorded(error)
             }
-            if ticket == self.generation, let progress = self.client.transferProgress() {
+            if let progress = await self.client.transferProgress(), ticket == self.generation {
                 self.notice = "导出完成 \(progress.completedFiles - progress.skippedFiles) 个文件，跳过 \(progress.skippedFiles) 个文件"
             }
         }

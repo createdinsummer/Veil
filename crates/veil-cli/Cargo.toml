@@ -1,5 +1,5 @@
 # veil-cli：Veil 的命令行用户入口。
-# 负责解析用户命令与交互，把容器操作委托给 veil-service；veil-core 提供加密、错误、
+# 负责解析用户命令与交互，通过本机协议把容器操作委托给 veil-service；veil-core 提供加密、错误、
 # 日志等底层能力。二进制产物名为 veil，库入口（src/lib.rs）供集成测试复用。
 [package]
 name = "veil-cli"
@@ -15,8 +15,17 @@ path = "src/main.rs"
 # 核心库
 # veil-core：加密、数据库连接、打包格式、日志等底层能力
 veil-core = { path = "../veil-core" }
-# veil-service：容器操作、工作区、链接及锁和版本控制的业务编排
-veil-service = { path = "../veil-service" }
+# 每个命令由本机服务执行，终端只编解码 JSON 和处理交互。
+veil-http = { path = "../veil-http" }
+veil-protocol = { path = "../veil-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1.9"
+# 直连实例回环地址，不使用代理或重定向；长任务期间并行发送冲突控制请求。
+tokio = { version = "1", features = ["rt", "net", "time", "macros"] }
+hyper = { version = "1", features = ["http1", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 
 # CLI 框架
 # clap：声明式参数解析与子命令分发（derive 宏 + cargo 版本注入）
@@ -55,12 +64,11 @@ winapi = { version = "0.3", features = ["consoleapi", "winnls", "processenv", "s
 libc = "0.2"
 
 [dev-dependencies]
+veil-service = { path = "../veil-service" }
 # 测试框架
 # assert_cmd：以子进程方式运行编译产物并断言输出与退出码
 assert_cmd = "2.0"
 # predicates：组合式断言，配合 assert_cmd 校验输出内容
 predicates = "3.0"
-# serde_json：解析测试中生成的 JSON（如日志导出文件）
-serde_json = "1.0"
 # tempfile：为集成测试创建隔离的临时目录
 tempfile = "3.8"

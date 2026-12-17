@@ -19,7 +19,7 @@ pub fn run(veil_name: &str, password: Option<String>) -> Result<()> {
     // shell 生命周期内复用同一 VeilManager，避免每次命令重新解析链接。
     let resolved = super::resolve_veil(veil_name)?;
     let display_name = resolved.name().to_owned();
-    let manager = super::container_client(&resolved);
+    let manager = &resolved;
 
     crate::outln!(
         "{}",
@@ -78,7 +78,7 @@ pub fn run(veil_name: &str, password: Option<String>) -> Result<()> {
             }
             "ls" | "list" => {
                 // 复用会话内的管理器列出文件；失败向上返回并结束会话。
-                list_files(&manager, pwd)?;
+                list_files(manager, pwd)?;
             }
             "info" => match manager.read_meta(pwd) {
                 // 读取成功则用最新元数据展示身份与统计。
@@ -267,11 +267,11 @@ fn list_files(manager: &CliContainer, password: &str) -> Result<()> {
 }
 
 /// 用已解密元数据打印容器名、文件数和明文总量。
-/// 入参：_veil_name（&str）为未使用兼容参数；metadata（&MetaData）为外层取得的敏感快照。
+/// 入参：_veil_name（&str）为未使用兼容参数；metadata（&MetadataView）为外层取得的展示摘要。
 /// 返回值：固定返回Ok(())，不再开库。
 /// 异常：无显式业务错误分支；u64总大小溢出受构建规则影响。
 /// 注意事项：名称取metadata，不取定位缓存；不计算磁盘分配量，也不认证密文正文。
-fn show_info(_veil_name: &str, metadata: &veil_core::metadata::MetaData) -> Result<()> {
+fn show_info(_veil_name: &str, metadata: &veil_protocol::command::MetadataView) -> Result<()> {
     // info 子命令直接复用已解密元数据，不进行第二次读取。
     crate::outln!("{}", crate::i18n::t("info.title").bright_cyan());
     crate::outln!(

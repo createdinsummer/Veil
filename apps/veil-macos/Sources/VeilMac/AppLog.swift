@@ -175,19 +175,4 @@ enum AppLog {
     /// - Throws: 不向调用方抛出异常。
     /// - 注意事项: 同步跨语言调用，可能等待日志处理；不保证磁盘物理同步成功，失败不会通过此接口报告。
     static func flush() { veil_logs_flush() }
-
-    /// 读取 Rust 日志导出结果，供用户保存故障反馈附件。
-    /// - Parameters: 无。
-    /// - Returns: Data，从 Rust 缓冲区复制的日志 JSON 字节；无论成功或失败都会归还原缓冲区。
-    /// - Throws: Rust 返回非成功类型或空数据指针时抛出 ClientError.invalidResponse。
-    /// - 注意事项: 依赖 Rust 日志服务；导出内容不是只限本次客户端错误，本方法不再执行脱敏或验证 JSON 结构。
-    static func export() throws -> Data {
-        let buffer = veil_logs_export()
-        // C ABI 返回的缓冲区用完必须归还，避免内存泄漏。
-        defer { veil_buffer_free(buffer) }
-        guard buffer.kind == 0, let data = buffer.data else {
-            throw ClientError.invalidResponse
-        }
-        return Data(bytes: data, count: buffer.length)
-    }
 }

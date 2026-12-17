@@ -14,10 +14,12 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 [dependencies]
 # veil-core：错误日志系统（client_error/export/flush）与测试期快速 KDF 开关。
 veil-core = { path = "../veil-core" }
-# veil-service：真正执行业务的服务层（VeilService/ServiceRequest/ServiceResponse），
-# 桥接层同时处理缓冲所有权、请求类型翻译、部分设置适配与错误封装。
+# veil-service：统一请求翻译、设置适配与业务执行；桥接层处理缓冲所有权及错误封装。
 veil-service = { path = "../veil-service" }
-# serde：请求枚举与响应的序列化/反序列化，derive 特性生成对应实现。
+# 公共请求类型及本机 HTTP 服务生命周期；旧接口仍直接调用业务分发。
+veil-protocol = { path = "../veil-protocol" }
+veil-http = { path = "../veil-http" }
+# serde：只序列化借用本机凭证的临时端点视图。
 serde = { version = "1", features = ["derive"] }
 # serde_json：Swift 请求 JSON 的解析与响应 JSON 的编码。
 serde_json = "1"

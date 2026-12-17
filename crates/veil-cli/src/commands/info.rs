@@ -21,7 +21,7 @@ use colored::Colorize;
 pub fn run(veil_name: &str, password: Option<String>) -> Result<()> {
     // info 绑定已确认的 ID，展示名称以加密元数据中的值为准。
     let resolved = super::resolve_veil(veil_name)?;
-    let manager = super::container_client(&resolved);
+    let manager = &resolved;
     let veil_dir = resolved.directory();
 
     let password_str = super::prompt_password(crate::i18n::t("prompt.veil_password"), password)?;

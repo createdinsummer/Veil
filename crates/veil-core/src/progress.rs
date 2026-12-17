@@ -33,7 +33,7 @@ use std::{
 ///
 /// 业务定位：把所有"进度数字"集中成一份可克隆的只读快照；UI 每次轮询拿到
 /// 的是独立副本；复制期间需要短暂持有快照锁，可能与工作线程互相等待。
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Default, Serialize, serde::Deserialize)]
 pub struct Snapshot {
     /// 当前操作类型（词汇见 protocol::Operation），决定取消等策略是否适用。
     pub operation: Operation,

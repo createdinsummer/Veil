@@ -1,5 +1,5 @@
 /// 验证 macOS 文件模型、容器状态和敏感诊断数据的展示与生命周期规则。
-/// 所属模块：桌面端模型 / Store 测试；纯模型用例使用构造快照，集成用例通过桥接层调用真实 Rust 服务。
+/// 所属模块：桌面端模型 / Store 测试；纯模型用例使用构造快照，集成用例通过本机协议调用真实 Rust 服务。
 /// 核心类型 ModelsTests 检查日志和筛选，NativeClientTests 检查持久化、缓存、预览和冲突处理；依赖 XCTest、ImageIO 和 VeilMac。
 /// 集成环境必须由运行者提供独立 VEIL_APP_DATA_DIR；用例会修改配置和容器登记，局部临时文件清理不等于数据库状态完全还原。
 import Foundation
@@ -13,9 +13,9 @@ final class ModelsTests: XCTestCase {
     /// 验证客户端错误会保留稳定错误码，但不会把用户提供的原始敏感文字写入日志。
     /// - Parameters: 无；由 XCTest 调用。
     /// - Returns: Void；业务结果通过断言验证，不符合预期会登记测试失败。
-    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、桥接调用或 XCTUnwrap 失败可传播错误。
+    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、本机协议调用或 XCTUnwrap 失败可传播错误。
     /// - 注意事项: 日志用例需独立 VEIL_APP_DATA_DIR；日志断言依赖没有其他并发用例向同一日志流提交记录。
-    func testClientErrorsKeepCodesWithoutPersistingUserText() throws {
+    func testClientErrorsKeepCodesWithoutPersistingUserText() async throws {
         guard ProcessInfo.processInfo.environment["VEIL_APP_DATA_DIR"] != nil else {
             throw XCTSkip("日志集成测试需要独立的测试目录")
         }
@@ -24,10 +24,11 @@ final class ModelsTests: XCTestCase {
         /// - Returns: [[String: Any]]，每项为一条日志对象，键值类型由导出的 JSON 决定。
         /// - Throws: 日志导出、JSON 解析或 XCTUnwrap 类型断言失败时传播错误。
         /// - 注意事项: 不是只读取本次测试新增记录；调用方先保存初始数量，再检查增量，不能与共享日志写入并发测试。
-        func records() throws -> [[String: Any]] {
-            try XCTUnwrap(JSONSerialization.jsonObject(with: AppLog.export()) as? [[String: Any]])
+        func records() async throws -> [[String: Any]] {
+            let data = try await AppLog.export(using: ServiceClient())
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
         }
-        let initialCount = try records().count
+        let initialCount = try await records().count
         let secret = "文件读取失败 password=secret-password /Users/private/confidential.txt"
         let underlying = NSError(domain: NSPOSIXErrorDomain, code: 13,
                                  userInfo: [NSLocalizedDescriptionKey: "原始文档内容及私人账号"])
@@ -42,10 +43,10 @@ final class ModelsTests: XCTestCase {
         AppLog.capture(NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))
         AppLog.capture(ClientError.service(secret))
         AppLog.capture(ClientError.unsupportedContent(secret))
-        let result = try records()
+        let result = try await records()
         XCTAssertEqual(result.count - initialCount, 2)
         XCTAssertEqual(result.last?["source_file"] as? String, "ModelsTests.swift")
-        let text = String(decoding: try AppLog.export(), as: UTF8.self)
+        let text = String(decoding: try await AppLog.export(using: ServiceClient()), as: UTF8.self)
         XCTAssertFalse(text.contains("secret-password"))
         XCTAssertFalse(text.contains("/Users/private"))
         XCTAssertFalse(text.contains("文件读取失败"))
@@ -58,16 +59,16 @@ final class ModelsTests: XCTestCase {
     /// 验证解码失败诊断不会泄露文件载荷或敏感字段名。
     /// - Parameters: 无；由 XCTest 调用。
     /// - Returns: Void；业务结果通过断言验证，不符合预期会登记测试失败。
-    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、桥接调用或 XCTUnwrap 失败可传播错误。
+    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、本机协议调用或 XCTUnwrap 失败可传播错误。
     /// - 注意事项: 日志用例需独立 VEIL_APP_DATA_DIR；日志断言依赖没有其他并发用例向同一日志流提交记录。
-    func testDecodingDiagnosticsOmitPayloadAndFieldNames() throws {
+    func testDecodingDiagnosticsOmitPayloadAndFieldNames() async throws {
         guard ProcessInfo.processInfo.environment["VEIL_APP_DATA_DIR"] != nil else {
             throw XCTSkip("日志集成测试需要独立的测试目录")
         }
         let secret = "客户完整私人数据无扩展名"
         let error = DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: secret))
         AppLog.capture(error)
-        let data = try AppLog.export()
+        let data = try await AppLog.export(using: ServiceClient())
         let text = String(decoding: data, as: UTF8.self)
         XCTAssertFalse(text.contains(secret))
         XCTAssertTrue(text.contains("corrupted_data"))
@@ -146,7 +147,7 @@ final class NativeClientTests: XCTestCase {
     /// 验证删除容器会清除空间登记与活动会话，避免 UI 继续展示已删除对象。
     /// - Parameters: 无；由 XCTest 调用。
     /// - Returns: Void；业务结果通过断言验证，不符合预期会登记测试失败。
-    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、桥接调用或 XCTUnwrap 失败可传播错误。
+    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、本机协议调用或 XCTUnwrap 失败可传播错误。
     /// - 注意事项: 需独立 VEIL_APP_DATA_DIR 及 VEIL_NATIVE_TESTS=1；通过真实服务产生配置或容器副作用，应在隔离环境运行。
     func testDeleteContainerClearsDirectoryRegistrationAndSession() async throws {
         guard ProcessInfo.processInfo.environment["VEIL_APP_DATA_DIR"] != nil,
@@ -173,7 +174,7 @@ final class NativeClientTests: XCTestCase {
     /// 验证自定义空间目录可持久化，并被新容器创建流程采用。
     /// - Parameters: 无；由 XCTest 调用。
     /// - Returns: Void；业务结果通过断言验证，不符合预期会登记测试失败。
-    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、桥接调用或 XCTUnwrap 失败可传播错误。
+    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、本机协议调用或 XCTUnwrap 失败可传播错误。
     /// - 注意事项: 需独立 VEIL_APP_DATA_DIR 及 VEIL_NATIVE_TESTS=1；通过真实服务产生配置或容器副作用，应在隔离环境运行。
     func testCustomSpaceDirectoryIsPersistedAndUsedForNewContainers() async throws {
         guard ProcessInfo.processInfo.environment["VEIL_APP_DATA_DIR"] != nil,
@@ -215,7 +216,7 @@ final class NativeClientTests: XCTestCase {
     /// 验证免密缓存窗口内可重开容器，过期后必须重新输入密码。
     /// - Parameters: 无；由 XCTest 调用。
     /// - Returns: Void；业务结果通过断言验证，不符合预期会登记测试失败。
-    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、桥接调用或 XCTUnwrap 失败可传播错误。
+    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、本机协议调用或 XCTUnwrap 失败可传播错误。
     /// - 注意事项: 需独立 VEIL_APP_DATA_DIR 及 VEIL_NATIVE_TESTS=1；通过真实服务产生配置或容器副作用，应在隔离环境运行。
     func testUnlockCacheSkipsPasswordWithinWindowAndExpires() async throws {
         guard ProcessInfo.processInfo.environment["VEIL_APP_DATA_DIR"] != nil,
@@ -262,7 +263,7 @@ final class NativeClientTests: XCTestCase {
     /// 验证进入新容器表单会锁定先前容器，取消后清除 Store.form 和错误；不验证视图密码文本或内存擦除。
     /// - Parameters: 无；由 XCTest 调用。
     /// - Returns: Void；业务结果通过断言验证，不符合预期会登记测试失败。
-    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、桥接调用或 XCTUnwrap 失败可传播错误。
+    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、本机协议调用或 XCTUnwrap 失败可传播错误。
     /// - 注意事项: 需独立 VEIL_APP_DATA_DIR 及 VEIL_NATIVE_TESTS=1；通过真实服务产生配置或容器副作用，应在隔离环境运行。
     func testFormNavigationLocksThePreviousContainerAndClearsCancelledInputState() async throws {
         guard ProcessInfo.processInfo.environment["VEIL_APP_DATA_DIR"] != nil,
@@ -304,7 +305,7 @@ final class NativeClientTests: XCTestCase {
     /// 验证缩略图会按预览需要缩小，并在锁定容器时清除缓存。
     /// - Parameters: 无；由 XCTest 调用。
     /// - Returns: Void；业务结果通过断言验证，不符合预期会登记测试失败。
-    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、桥接调用或 XCTUnwrap 失败可传播错误。
+    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、本机协议调用或 XCTUnwrap 失败可传播错误。
     /// - 注意事项: 需独立 VEIL_APP_DATA_DIR 及 VEIL_NATIVE_TESTS=1；通过真实服务产生配置或容器副作用，应在隔离环境运行。
     func testThumbnailsAreDownsampledAndClearedOnLock() async throws {
         guard ProcessInfo.processInfo.environment["VEIL_APP_DATA_DIR"] != nil,
@@ -350,7 +351,7 @@ final class NativeClientTests: XCTestCase {
     /// 验证关闭预览后会移除该预览专用的明文临时文件。
     /// - Parameters: 无；由 XCTest 调用。
     /// - Returns: Void；业务结果通过断言验证，不符合预期会登记测试失败。
-    /// - Throws: 文件系统、日志导出、桥接调用或 XCTUnwrap 失败可传播错误。
+    /// - Throws: 文件系统、日志导出、本机协议调用或 XCTUnwrap 失败可传播错误。
     /// - 注意事项: 仅验证本例构造的数据和所列断言，不代表完整界面、权限失败或并发场景均已覆盖。
     func testPreviewRemovesItsPrivateTemporaryFile() throws {
         let file = FileEntry(id: "video", name: "旅行/短片.mp4", size: 8, version: 1,
@@ -375,7 +376,7 @@ final class NativeClientTests: XCTestCase {
     /// 验证预览会先创建受控临时副本，容器锁定后清理副本。
     /// - Parameters: 无；由 XCTest 调用。
     /// - Returns: Void；业务结果通过断言验证，不符合预期会登记测试失败。
-    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、桥接调用或 XCTUnwrap 失败可传播错误。
+    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、本机协议调用或 XCTUnwrap 失败可传播错误。
     /// - 注意事项: 需独立 VEIL_APP_DATA_DIR 及 VEIL_NATIVE_TESTS=1；通过真实服务产生配置或容器副作用，应在隔离环境运行。
     func testShowPreviewWritesTemporaryFileAndLockCleansItUp() async throws {
         guard ProcessInfo.processInfo.environment["VEIL_APP_DATA_DIR"] != nil,
@@ -413,7 +414,7 @@ final class NativeClientTests: XCTestCase {
     /// 验证导出冲突复核要求明确选择，取消时不会覆盖已有目标文件。
     /// - Parameters: 无；由 XCTest 调用。
     /// - Returns: Void；业务结果通过断言验证，不符合预期会登记测试失败。
-    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、桥接调用或 XCTUnwrap 失败可传播错误。
+    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、本机协议调用或 XCTUnwrap 失败可传播错误。
     /// - 注意事项: 需独立 VEIL_APP_DATA_DIR 及 VEIL_NATIVE_TESTS=1；通过真实服务产生配置或容器副作用，应在隔离环境运行。
     func testExportReviewAndCancellationPreserveExistingFiles() async throws {
         guard ProcessInfo.processInfo.environment["VEIL_APP_DATA_DIR"] != nil,
@@ -473,7 +474,7 @@ final class NativeClientTests: XCTestCase {
     /// 验证导入冲突必须逐项选择，锁定容器会取消尚未提交的复核。
     /// - Parameters: 无；由 XCTest 调用。
     /// - Returns: Void；业务结果通过断言验证，不符合预期会登记测试失败。
-    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、桥接调用或 XCTUnwrap 失败可传播错误。
+    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、本机协议调用或 XCTUnwrap 失败可传播错误。
     /// - 注意事项: 需独立 VEIL_APP_DATA_DIR 及 VEIL_NATIVE_TESTS=1；通过真实服务产生配置或容器副作用，应在隔离环境运行。
     func testImportReviewRequiresChoicesAndLockCancelsPendingReview() async throws {
         guard ProcessInfo.processInfo.environment["VEIL_APP_DATA_DIR"] != nil,
@@ -538,7 +539,7 @@ final class NativeClientTests: XCTestCase {
     /// 验证 Swift 客户端通过桥接层调用 Rust 服务完成真实容器业务。
     /// - Parameters: 无；由 XCTest 调用。
     /// - Returns: Void；业务结果通过断言验证，不符合预期会登记测试失败。
-    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、桥接调用或 XCTUnwrap 失败可传播错误。
+    /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、本机协议调用或 XCTUnwrap 失败可传播错误。
     /// - 注意事项: 需独立 VEIL_APP_DATA_DIR 及 VEIL_NATIVE_TESTS=1；通过真实服务产生配置或容器副作用，应在隔离环境运行。
     func testSwiftCallsRealRustService() async throws {
         guard ProcessInfo.processInfo.environment["VEIL_APP_DATA_DIR"] != nil,
@@ -566,17 +567,21 @@ final class NativeClientTests: XCTestCase {
         try await client.execute(NativeRequest(operation: "set_import_commit_count", count: 8))
         XCTAssertEqual(updated.files.count, 1)
         XCTAssertEqual(updated.files.first?.category, .document)
-        let importProgress = try XCTUnwrap(client.transferProgress())
+        let imported = await client.transferProgress()
+        let importProgress = try XCTUnwrap(imported)
         XCTAssertEqual(importProgress.phase, "completed")
         XCTAssertEqual(importProgress.pendingFiles, 0)
         XCTAssertEqual(importProgress.processedBytes, UInt64(content.count))
-        XCTAssertFalse(client.cancelTransfer())
+        let cancelled = await client.cancelTransfer()
+        XCTAssertFalse(cancelled)
         let retried: ContainerSnapshot = try await client.json(NativeRequest(operation: "import_files", sources: [source.path], directory: ""))
         XCTAssertEqual(retried.files.count, 1)
-        XCTAssertEqual(client.transferProgress()?.skippedFiles, 1)
+        let retryProgress = await client.transferProgress()
+        XCTAssertEqual(retryProgress?.skippedFiles, 1)
         let exported = root.appendingPathComponent("exported.txt")
         try await client.execute(NativeRequest(operation: "export_file", name: "说明.txt", destination: exported.path))
-        let exportProgress = try XCTUnwrap(client.transferProgress())
+        let exportSnapshot = await client.transferProgress()
+        let exportProgress = try XCTUnwrap(exportSnapshot)
         XCTAssertEqual(exportProgress.operation, "export")
         XCTAssertEqual(exportProgress.phase, "completed")
         XCTAssertEqual(exportProgress.processedBytes, UInt64(content.count))

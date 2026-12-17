@@ -271,8 +271,9 @@ import ImageIO
     /// 注意事项：generation递增仅约束显式检查者，底层取消为协作式；在途密码副本和临时文件可能晚于此方法清理，不能声称全部旧任务强制失效。
     func lock() async {
         // 递增代次并清界面，已持旧ticket且主动比较的结果会被忽略，不强制停止所有后台工作。
-        generation += 1; _ = client.cancelTransfer(); completeImportReview(nil); container = nil; preview = nil; export = nil; exportSelection = nil; directory = ""; search = ""; category = nil
+        generation += 1; completeImportReview(nil); container = nil; preview = nil; export = nil; exportSelection = nil; directory = ""; search = ""; category = nil
         thumbnails.removeAll(); textThumbnails.removeAll(); thumbnailTasks.removeAll(); thumbnailFailures.removeAll()
+        _ = await client.cancelTransfer()
         // 等待Rust清主会话；不撤回在途密码副本。失败记录并显示，界面保持清空。
         do { try await client.execute(NativeRequest(operation: "lock")) } catch { AppLog.capture(error); self.error = error.localizedDescription }
     }
@@ -301,12 +302,13 @@ import ImageIO
     /// 返回值：Void，直接取消被首次受理时显示正在取消。
     /// 异常：不抛错。
     /// 注意事项：有continuation时先恢复nil，由轮询任务再发取消；方法返回不代表后台线程结束。
-    func cancelImport() {
+    func cancelImport() async {
+        let ticket = generation
         if importReview != nil { completeImportReview(nil) }
-        else if client.cancelTransfer() { importStatus = "正在取消" }
+        else if await client.cancelTransfer(), ticket == generation, importStatus != nil { importStatus = "正在取消" }
     }
 
-    /// 服务端传输进度的最新快照（导入 / 导出通用），由轮询任务周期性刷新。
+    /// 服务端传输进度的最新快照（导入 / 导出通用），由本机进度订阅刷新。
     @Published private(set) var importProgress: ImportTransferProgress?
 
     /// 轮询传输冲突，挂起等待UI决议后提交给Rust继续处理。
@@ -331,38 +333,38 @@ import ImageIO
                         }
                     } onCancel: { Task { @MainActor in self.completeImportReview(nil, id: batch.id) } }
                     // 用户中止（nil）或会话已失效：取消传输并退出循环。
-                    guard let resolutions, ticket == generation, !Task.isCancelled else { _ = client.cancelTransfer(); return }
+                    guard ticket == generation, !Task.isCancelled else { return }
+                    guard let resolutions else { _ = await client.cancelTransfer(); return }
                     // 把裁决结果提交给服务端继续传输。
                     try await client.execute(NativeRequest(operation: exporting ? "resolve_export_conflicts" : "resolve_import_conflicts", id: batch.id, resolutions: resolutions))
                 }
             } catch { AppLog.capture(error);
                 // 轮询失败即中止本次传输，并把错误反馈给用户。
-                if ticket == generation, !Task.isCancelled { self.error = error.localizedDescription; _ = client.cancelTransfer() }
+                if ticket == generation, !Task.isCancelled { self.error = error.localizedDescription; _ = await client.cancelTransfer() }
                 return
             }
             try? await Task.sleep(for: .milliseconds(150))
         }
     }
 
-    /// 同时轮询冲突/进度并等待一次流式导入完成。
+    /// 轮询冲突、订阅进度并等待一次流式导入完成。
     /// 入参：urls（[URL]）每项本地来源；ticket为本次会话代次。
     /// 返回值：Void，有效票据下更新container/notice，取消阶段可转为提示并正常返回。
     /// 异常：普通失败尽力刷新已提交视图后经AppLog.recorded抛出。
-    /// 注意事项：目录参数在发请求时取当前mode/directory；轮询任务的进度赋值不查ticket，defer统一取消/清理。完成数含跳过，部分成功保留，Swift任务取消不自动停止detached Rust。
+    /// 注意事项：目录参数在发请求时取当前mode/directory；订阅结果按ticket过滤，defer统一取消/清理。完成数含跳过，部分成功保留，Swift任务取消不自动停止detached Rust。
     private func importSources(_ urls: [URL], ticket: Int) async throws {
         importStatus = "正在导入文件"
         // 子任务 1：冲突轮询（期间遇到重名冲突会弹出裁决页）。
         let conflicts = Task { @MainActor in await self.pollImportConflicts(ticket: ticket) }
-        // 子任务 2：进度轮询，每 150ms 取一次服务端进度快照。
+        // 子任务 2：订阅进度，校验当前会话代次。
         let progress = Task { @MainActor in
-            while !Task.isCancelled {
-                let snapshot = self.client.transferProgress()
+            for await snapshot in self.client.progressUpdates() {
+                guard !Task.isCancelled, ticket == self.generation else { break }
                 // 只展示导入方向的进度，导出方向的快照丢弃。
-                self.importProgress = snapshot?.operationKind == .importFile ? snapshot : nil
-                try? await Task.sleep(for: .milliseconds(150))
+                self.importProgress = snapshot.operationKind == .importFile ? snapshot : nil
             }
         }
-        // 无论成败，结束时停掉两个轮询并清理冲突挂起状态与进度文案。
+        // 无论成败，结束时停止订阅和冲突轮询并清理冲突挂起状态与进度文案。
         defer { conflicts.cancel(); progress.cancel(); completeImportReview(nil); importStatus = nil; importProgress = nil }
         do {
             // 按类型浏览时不带目录参数，按路径浏览时导入到当前目录。
@@ -370,14 +372,14 @@ import ImageIO
             if ticket == generation {
                 container = result
                 // 成功后用最终进度生成“完成 / 跳过”提示。
-                if let progress = client.transferProgress() { notice = "已完成 \(progress.completed_files) 个文件，跳过 \(progress.skipped_files) 个文件" }
+                if let progress = await client.transferProgress(), ticket == generation { notice = "已完成 \(progress.completed_files) 个文件，跳过 \(progress.skipped_files) 个文件" }
             }
         } catch {
             // 失败时先尝试刷新容器快照，保留已导入的文件列表。
             if ticket == generation,
                let refreshed: ContainerSnapshot = try? await client.json(NativeRequest(operation: "refresh")), ticket == generation { container = refreshed }
             // 用户主动取消：给出温和的中止提示而不是错误弹窗。
-            if ticket == generation, let progress = client.transferProgress(), progress.phaseKind == .cancelled {
+            if let progress = await client.transferProgress(), ticket == generation, progress.phaseKind == .cancelled {
                 notice = "导入已中止，已完成 \(progress.completed_files) 个文件（其中跳过 \(progress.skipped_files) 个）"
                 return
             }
@@ -448,7 +450,7 @@ import ImageIO
             defer { AppLog.attempt({ try FileManager.default.removeItem(at: folder) }) }
             // 让服务把解密后的文件副本写到这个临时目录。
             let url = folder.appendingPathComponent(file.leafName)
-            try await client.execute(NativeRequest(operation: "export_file", name: file.name, destination: url.path))
+            try await client.execute(NativeRequest(operation: "export_preview", name: file.name, destination: url.path))
             guard ticket == generation, !Task.isCancelled else { return }
             if isText {
                 // 文本：读出来解码后取前 300 字作为缩略内容。
@@ -518,21 +520,20 @@ import ImageIO
         let result: ContainerSnapshot = try await self.client.json(NativeRequest(operation: "remove_path", name: item.path))
         if ticket == self.generation { self.container = result }
     } }
-    /// 发起流式导出并配套冲突/进度轮询。
+    /// 发起流式导出并配套冲突轮询和进度订阅。
     /// 入参：names（[String]）每项一个内部选择；destination（URL）为目标；ticket为代次。
     /// 返回值：Void，服务成功后返回。
     /// 异常：服务或协议错误向上抛，defer清理轮询/审核/进度。
-    /// 注意事项：进度任务只按operation过滤不查ticket；外层负责安全作用域和完成提示；取消轮询不自动撤回已发布文件。
+    /// 注意事项：进度任务按operation和ticket过滤；外层负责安全作用域和完成提示；取消轮询不自动撤回已发布文件。
     private func streamExport(_ names: [String], to destination: URL, ticket: Int) async throws {
         importStatus = "正在导出文件"
         // 导出同样可能遇到目标目录重名冲突，复用同一套冲突轮询（exporting 模式）。
         let conflicts = Task { @MainActor in await self.pollImportConflicts(ticket: ticket, exporting: true) }
-        // 进度轮询：只展示导出方向的进度。
+        // 进度订阅：只展示导出方向的进度。
         let progress = Task { @MainActor in
-            while !Task.isCancelled {
-                let snapshot = self.client.transferProgress()
-                self.importProgress = snapshot?.operationKind == .exportFile ? snapshot : nil
-                try? await Task.sleep(for: .milliseconds(150))
+            for await snapshot in self.client.progressUpdates() {
+                guard !Task.isCancelled, ticket == self.generation else { break }
+                self.importProgress = snapshot.operationKind == .exportFile ? snapshot : nil
             }
         }
         defer { conflicts.cancel(); progress.cancel(); completeImportReview(nil); importStatus = nil; importProgress = nil }
@@ -555,14 +556,14 @@ import ImageIO
         do { try await self.streamExport([entry.path], to: target, ticket: ticket) }
         catch {
             // 用户取消导出：已导出的文件保留，给出温和提示。
-            if ticket == self.generation, self.client.transferProgress()?.phaseKind == .cancelled {
+            if await self.client.transferProgress()?.phaseKind == .cancelled, ticket == self.generation {
                 self.notice = "导出已中止，已导出的文件已保留"
                 return
             }
             throw AppLog.recorded(error)
         }
         // 成功后统计实际完成与跳过的文件数。
-        if ticket == self.generation, let progress = self.client.transferProgress() {
+        if let progress = await self.client.transferProgress(), ticket == self.generation {
             self.notice = "导出完成 \(progress.completed_files - progress.skipped_files) 个文件，跳过 \(progress.skipped_files) 个文件"
         }
     } }
@@ -572,9 +573,9 @@ import ImageIO
     /// 返回值：Void，成功设置export，失败设置error。
     /// 异常：捕获AppLog.export错误并记录。
     /// 注意事项：不通过busy、未锁定到任务generation；Data全量在内存，导出目标稍后由系统面板决定。
-    func prepareErrorLogExport() {
+    func prepareErrorLogExport() async {
         do {
-            export = ExportItem(name: "Veil-错误日志.json", document: ExportDocument(data: try AppLog.export()))
+            export = ExportItem(name: "Veil-错误日志.json", document: ExportDocument(data: try await AppLog.export(using: client)))
         } catch {
             AppLog.capture(error)
             self.error = error.localizedDescription
@@ -618,7 +619,7 @@ import ImageIO
         defer { if !retained { AppLog.attempt({ try FileManager.default.removeItem(at: folder) }) } }
         // 服务端把解密后的文件副本写到临时目录。
         let url = folder.appendingPathComponent(file.leafName)
-        try await self.client.execute(NativeRequest(operation: "export_file", name: file.name, destination: url.path))
+        try await self.client.execute(NativeRequest(operation: "export_preview", name: file.name, destination: url.path))
         guard ticket == self.generation else { return }
         if isImage || isVideo {
             // 图片 / 视频交给文件 URL 预览，临时目录由 PreviewItem 接管，关闭预览时删除。

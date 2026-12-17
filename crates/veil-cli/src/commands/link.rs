@@ -9,7 +9,7 @@ use crate::error::Result;
 use crate::i18n;
 use colored::Colorize;
 use std::path::Path;
-use veil_service::{ServiceRequest, ServiceResponse};
+use veil_protocol::command::{Command, PlanView};
 
 /// 为已有容器创建不覆盖的便携链接入口。
 /// 入参：target（&str）为名称/ID/目录/既有链接；output（`Option<&str>`）为新链接路径，None按服务默认规则。
@@ -19,44 +19,34 @@ use veil_service::{ServiceRequest, ServiceResponse};
 pub fn run(target: &str, output: Option<&str>) -> Result<()> {
     // 目标是目录时先尝试用本机登记缓存解析，避免不必要的密码询问。
     if Path::new(target).is_dir() {
-        let cached = super::request(ServiceRequest::ResolveContainer { selector: target });
+        let cached = super::request::<()>(Command::ResolveContainer {
+            selector: target.into(),
+        });
         if cached.is_err() {
             // 缓存不足：用目录与密码重新登记，恢复本次访问目标的完整缓存正文。
             use secrecy::ExposeSecret;
             let password = super::prompt_password(i18n::t("password.prompt"), None)?;
-            super::request(ServiceRequest::RegisterContainer {
-                directory: Path::new(target),
-                password: password.expose_secret(),
+            super::request::<()>(Command::RegisterContainer {
+                directory: target.into(),
+                password: password.expose_secret().into(),
             })?;
         }
     }
     // 两步式：先准备链接计划（解析目标、校验输出路径与扩展名），再提交生成。
-    let plan = match super::request(ServiceRequest::PrepareLink {
-        target,
-        output: output.map(Path::new),
-    })? {
-        ServiceResponse::LinkPrepared(plan) => plan,
-        // 响应类型与请求不匹配属于服务协议错误。
-        _ => {
-            return Err(
-                veil_core::error::VeilError::WorkError("服务响应类型不符合请求".into()).into(),
-            );
-        }
-    };
+    let client = super::Client::new()?;
+    let plan: PlanView = client.command(Command::PrepareLink {
+        target: target.into(),
+        output: output.map(Into::into),
+    })?;
     // 链接可能是从配置缓存恢复的，提醒用户缓存正文已写回。
-    if let Some(path) = plan.recovered_link() {
+    if let Some(path) = plan.recovered_link.as_deref() {
         crate::hints::show_link_recovery_hint(path);
     }
     // 提交计划：真正写出链接文件。
-    let path = match super::request(ServiceRequest::CommitLink { plan })? {
-        ServiceResponse::LinkCreated(path) => path,
-        // 响应类型与请求不匹配属于服务协议错误。
-        _ => {
-            return Err(
-                veil_core::error::VeilError::WorkError("服务响应类型不符合请求".into()).into(),
-            );
-        }
-    };
+    let path: std::path::PathBuf = client.command(Command::Commit {
+        id: plan.id,
+        password: None,
+    })?;
     // 输出最终生成的链接路径。
     crate::outln!(
         "{}",

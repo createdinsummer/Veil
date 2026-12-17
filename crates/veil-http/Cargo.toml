@@ -1,0 +1,33 @@
+# 文件作用：把公共请求协议接入仅监听本机回环地址的 HTTP/1 服务。
+# 所属模块：原生应用内嵌传输层；调用方持有实例，按需启动，不注册系统守护进程。
+[package]
+name = "veil-http"
+edition.workspace = true
+version.workspace = true
+rust-version = "1.89"
+
+[dependencies]
+# 公共协议与业务调度；文件加解密、冲突及进度均沿用现有服务。
+veil-protocol = { path = "../veil-protocol" }
+veil-service = { path = "../veil-service" }
+# axum 处理路由及 WebSocket 升级；hyper 对每条连接限制请求头长度与读取时间。
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "json"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+http-body-util = "0.1"
+# 仅启用单线程事件循环及定时、同步和套接字能力；阻塞业务由专用线程池执行。
+tokio = { version = "1", features = ["rt", "net", "sync", "time", "macros"] }
+# 请求解析与进度事件编码。
+serde_json = "1"
+# 每个实例独立生成一份随机凭证；固定长度比对，析构时清零自有凭证。
+getrandom = "0.2"
+hex = "0.4"
+subtle = "2"
+zeroize = "1.9"
+
+[dev-dependencies]
+# 使用独立应用数据目录与测试 KDF，覆盖真实回环请求和文件导入导出。
+veil-core = { path = "../veil-core" }
+tempfile = "3"
+# 测试客户端与服务端共用已锁定的 WebSocket 帧实现，走真实握手和回环连接。
+tungstenite = "0.29"

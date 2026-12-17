@@ -10,37 +10,14 @@ use crate::{
     session::{SessionImportAction, SessionImportResolution},
     storage::invalid,
 };
-use serde::Serialize;
+
 use std::sync::Mutex;
 use veil_core::{progress, queue::BoundedQueue};
 // 待确认＋展示中＋已解决的总上限：超过则拒绝继续接收新任务。
 const WAIT_LIMIT: usize = 128;
 // 每次展示给用户的冲突数量上限（一屏可见的数量）。
 const DISPLAY_LIMIT: usize = 32;
-/// 单条冲突的展示视图：目标路径、内容是否相同、是否目录、附加错误。
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConflictView {
-    /// 导入时为容器内目标路径，导出时为普通文件系统目标位置；用于向用户展示并精确关联选择。
-    pub target: String,
-    /// 比较阶段观察到双方内容是否相同，供用户决定跳过；实际继续执行前仍需按业务规则再检查源和目标。
-    pub same_content: bool,
-    /// 冲突目标是否是目录（目录不能选择「覆盖」）。
-    pub is_directory: bool,
-    /// 冲突之外的附加错误说明（有错误时也不允许覆盖）。
-    pub error: Option<String>,
-}
-/// 一次展示给用户的冲突批次。
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConflictBatch {
-    /// 批次令牌：用户提交选择时必须原样带回，防止对旧批次作答。
-    pub id: String,
-    /// 本次传输的总文件数（用于界面显示进度）。
-    pub total_files: u64,
-    /// 本批次要用户处理的冲突清单。
-    pub conflicts: Vec<ConflictView>,
-}
+pub use veil_protocol::command::{ConflictBatch, ConflictView};
 /// 一个等待用户决策的传输任务：工作负载＋展示视图＋用户已做的选择。
 pub(crate) struct Waiting<W> {
     /// 被挂起的业务工作 W，导入/导出各自定义来源与目标；收到决定后取回继续检查，不是已提交结果。
