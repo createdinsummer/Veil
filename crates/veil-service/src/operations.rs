@@ -169,16 +169,8 @@ pub enum ContainerOperationResult {
     Packed { file_count: usize, size: u64 },
 }
 
-/// 容器信息及统计数据。
-pub struct ContainerInfo {
-    /// 容器元数据（身份、名称、创建时间、文件与目录清单、密钥材料）。
-    pub metadata: MetaData,
-    /// 容器目录普通文件逻辑长度之和，不等于文件系统实际分配块数。
-    pub disk_usage: u64,
-    /// 按 MIME 类型统计的文件数量分布，键是 MIME 类型、值是文件个数。
-    pub mime_distribution: std::collections::BTreeMap<String, usize>,
-}
-
+use crate::container::disk_usage::directory_size;
+pub use crate::container::info::ContainerInfo;
 /// 分派一次容器业务请求，并把底层结果包装为统一的客户端响应。
 /// 入参：manager（&VeilManager）包含容器路径、预期身份和锁选项；operation（ContainerOperation）是一次按值消费的请求，其借用数据须在本次同步调用期间有效。
 /// 返回值：成功返回与请求对应的 ContainerOperationResult；导出/改密以 Done 表示成功，打包返回文件数和输出文件字节数。
@@ -191,31 +183,10 @@ pub(crate) fn execute(
     use ContainerOperation as Op;
     use ContainerOperationResult as Out;
     // 改密操作涉及的旧/新密码提前登记进脱敏器，防止意外进入日志。
-    match &operation {
-        Op::ChangePassword { old, new, .. } => {
-            veil_core::logging::remember_sensitive(old);
-            veil_core::logging::remember_sensitive(new);
-        }
-        _ => {}
-    }
+
     Ok(match operation {
         // 读信息：元数据＋目录磁盘占用＋按扩展名猜 MIME 后的分布统计。
-        Op::ReadInfo { password } => {
-            let metadata = manager.read_meta(password)?;
-            let disk_usage = directory_size(&manager.veil_dir)?;
-            // 遍历全部文件条目，按扩展名猜测 MIME 类型并计数。
-            let mut mime_distribution = std::collections::BTreeMap::new();
-            for file in &metadata.files {
-                let mime = veil_core::mime::guess_mime(&file.original_name)
-                    .unwrap_or_else(|| "application/octet-stream".into());
-                *mime_distribution.entry(mime).or_insert(0) += 1;
-            }
-            Out::Info(ContainerInfo {
-                metadata,
-                disk_usage,
-                mime_distribution,
-            })
-        }
+        Op::ReadInfo { password } => Out::Info(crate::container::info::read(manager, password)?),
         // 磁盘展示统计：递归普通文件逻辑长度，符号链接与特殊文件不计入。
         Op::DiskUsage => Out::DiskUsage(directory_size(&manager.veil_dir)?),
         // 读元数据。
@@ -268,43 +239,13 @@ pub(crate) fn execute(
         }
         // 改密：full 走完整改密（轮换文件密钥重写全部密文），否则只改数据库密码保护。
         Op::ChangePassword { old, new, full } => {
-            if full {
-                manager.change_password_full(old, new)?
-            } else {
-                manager.change_password(old, new)?
-            };
+            crate::container::change_password::change(manager, old, new, full)?;
             Out::Done
         }
         // 打包：不允许覆盖已有输出文件；成功后回报文件数与包大小。
         Op::Pack { output, password } => {
-            let count = crate::package::VeilPacker::new(output)
-                .without_overwrite()
-                .pack_container(manager, password)?;
-            Out::Packed {
-                file_count: count,
-                size: std::fs::metadata(output)?.len(),
-            }
+            let (file_count, size) = crate::package::pack::pack(manager, output, password)?;
+            Out::Packed { file_count, size }
         }
     })
-}
-
-/// 累计容器目录下普通文件的逻辑长度，供界面展示存储规模。
-/// 入参：path（&Path）为要统计的目录。
-/// 返回值：成功返回 u64 字节总数，超过上限时饱和为 u64::MAX。
-/// 异常：目录遍历、条目类型或元数据读取失败返回 io::Error。
-/// 注意事项：递归普通目录，跳过符号链接和特殊文件；统计文件长度而非真实分配磁盘块，硬链接也可能重复计数。无快照锁，结果可能受并发变化影响。
-fn directory_size(path: &Path) -> std::io::Result<u64> {
-    // 累加已访问子树中的普通文件长度；使用饱和加法避免极端目录导致整数回绕。
-    let mut total = 0u64;
-    // 遍历目录条目：子目录递归累计，普通文件累加文件长度。
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            total = total.saturating_add(directory_size(&entry.path())?);
-        } else if file_type.is_file() {
-            total = total.saturating_add(entry.metadata()?.len());
-        }
-    }
-    Ok(total)
 }

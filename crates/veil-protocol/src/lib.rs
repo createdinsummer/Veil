@@ -1,9 +1,10 @@
 //! 文件作用：定义 Veil 本机协议第一版的请求、响应与进度通知格式。
 //! 所属模块：跨客户端公共数据模型。不依赖服务端、套接字或 C ABI，可独立用于 Rust 客户端。
-//! 版本约定：路径选择协议版本；请求正文沿用原生 operation 标签，响应载荷保留业务字段。
+//! 版本约定：路径选择协议版本；独立路由只含参数，兼容请求保留 operation 标签，响应载荷保留业务字段。
 //! 业务边界：只传递命令、路径与元数据。文件的读取、写入及临时目录生命周期由本机处理。
 
 pub mod command;
+pub mod params;
 mod request;
 
 pub use request::{Request, SessionImportAction, SessionImportResolution};
@@ -46,4 +47,12 @@ pub enum Response<T> {
 pub enum Event<T> {
     /// 当前传输进度的完整快照，允许合并相邻更新，无需重放历史事件。
     Progress(T),
+}
+
+/// 传输冲突必须指明所属队列，避免误用另一方向的令牌。
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Import,
+    Export,
 }

@@ -47,11 +47,14 @@ mod client;
 use crate::error::Result;
 use client::Client;
 pub use client::{CliContainer, resolve_veil};
-use veil_protocol::command::Command;
+use veil_protocol::params::*;
 
 /// 发送不依赖准备令牌的独立命令。准备和提交必须由同一 Client 连续发送。
-pub(crate) fn request<T: serde::de::DeserializeOwned>(command: Command) -> Result<T> {
-    Client::new()?.command(command)
+pub(crate) fn request<T: serde::de::DeserializeOwned>(
+    route: &'static str,
+    params: impl serde::Serialize,
+) -> Result<T> {
+    Client::new()?.command(route, params)
 }
 
 /// 以终端适配编码显示提示，再读取无回显密码。
@@ -175,9 +178,12 @@ fn validate_new_password(password: secrecy::SecretString) -> Result<secrecy::Sec
     use secrecy::ExposeSecret;
 
     // 当前公共服务只校验非空，不校验密码强度；命令层转发其结果。
-    request::<()>(Command::ValidatePassword {
-        password: password.expose_secret().into(),
-    })?;
+    request::<()>(
+        CONTAINER_VALIDATE_PASSWORD,
+        ValidatePassword {
+            password: password.expose_secret().into(),
+        },
+    )?;
     Ok(password)
 }
 

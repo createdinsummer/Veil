@@ -91,7 +91,7 @@ extension ServiceClient {
     /// 注意事项：await锁定期间actor可重入，不能证明其他请求已结束或所有密码副本销毁；调用方需保证清理期间无并发业务。仅用于清理本机数据入口。
     func clearLocalData() async throws {
         do {
-            try await execute(NativeRequest(operation: "lock"))
+            try await execute(NativeRequest(route: .containerLock))
             // 依次清理 Application Support、Caches 与临时目录里的 Veil 数据。
             let files = FileManager.default
             let support = files.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]

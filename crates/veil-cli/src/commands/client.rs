@@ -16,9 +16,14 @@ use tokio::{
 };
 use veil_core::{error::VeilError, progress::Snapshot};
 use veil_protocol::{
-    CALL_PATH, Request, Response, SessionImportAction, SessionImportResolution, command::*,
+    Direction, Response, SessionImportAction, SessionImportResolution,
+    command::{
+        ConflictBatch, ContainerPathKind, ContainerView, FileSummary, InfoView, MetadataView,
+        MovedPathKind, RemovedPathKind, TransferResult,
+    },
+    params::*,
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 /// 一个命令上下文。服务事件循环与客户端独立，终端阻塞等待输入不妨碍服务响应取消。
 pub(super) struct Client {
@@ -29,31 +34,6 @@ pub(super) struct Client {
 /// 传输失败不得将含口令的 JSON、认证头或响应正文附到 CLI 的错误日志。
 fn transport_error(_: impl std::fmt::Display) -> CommandError {
     VeilError::WorkError("本机服务通信失败或响应格式无效".into()).into()
-}
-
-/// 编码请求并尽早清理终端从 SecretString 复制出来的临时口令。
-/// 入参：request 为本次命令或控制请求；返回值：发送完毕后清零的 JSON 缓冲。
-/// 异常：编码失败仍清理已取得的口令；注意事项：不保证系统套接字及依赖库的副本清零。
-fn encode(mut request: Request) -> Result<Zeroizing<Vec<u8>>> {
-    let encoded = serde_json::to_vec(&request);
-    if let Request::Command { command } = &mut request {
-        match command {
-            Command::Operate { password, task, .. } => {
-                password.zeroize();
-                if let ContainerTask::ChangePassword { new, .. } = task {
-                    new.zeroize();
-                }
-            }
-            Command::Commit {
-                password: Some(password),
-                ..
-            }
-            | Command::RegisterContainer { password, .. }
-            | Command::ValidatePassword { password } => password.zeroize(),
-            _ => {}
-        }
-    }
-    encoded.map(Zeroizing::new).map_err(transport_error)
 }
 
 impl Client {
@@ -68,27 +48,36 @@ impl Client {
     /// 排他创建本机日志导出文件，终端只接收完成状态。
     pub(super) fn export_logs(&self, destination: std::path::PathBuf) -> Result<()> {
         self.runtime
-            .block_on(self.call(Request::ExportLogs { destination }))
+            .block_on(self.call(DIAGNOSTICS_EXPORT_LOGS, ExportLogs { destination }))
     }
 
     /// 在同步命令入口等待一条动作的最终结果；流式任务另由 transfer 同时驱动控制请求。
-    pub(super) fn command<T: DeserializeOwned>(&self, command: Command) -> Result<T> {
-        self.runtime
-            .block_on(self.call(Request::Command { command }))
+    pub(super) fn command<T: DeserializeOwned>(
+        &self,
+        route: &'static str,
+        params: impl serde::Serialize,
+    ) -> Result<T> {
+        self.runtime.block_on(self.call(route, params))
     }
 
     /// 用独立连接发送一条请求，长任务与冲突控制互不占用连接。
-    /// 入参：request 为公共协议请求；T 为成功载荷类型，空值使用 ()。
+    /// 入参：route 为固定路径，params 仅含该接口参数；T 为成功载荷类型，空值使用 ()。
     /// 返回值：已解码的展示数据；异常：连接、序列化及业务失败映射为终端错误。
     /// 注意事项：断线时写入结果可能已提交，禁止自动重试。自有请求缓冲释放时清零。
-    async fn call<T: DeserializeOwned>(&self, request: Request) -> Result<T> {
+    async fn call<T: DeserializeOwned>(
+        &self,
+        route: &'static str,
+        params: impl serde::Serialize,
+    ) -> Result<T> {
         let address = self.server.address();
-        let body = encode(request)?;
+        // 即使编码失败，参数中的 Password 也在离开作用域时清零。
+        let body = Zeroizing::new(serde_json::to_vec(&params).map_err(transport_error)?);
+        drop(params);
         let mut credential =
             hyper::header::HeaderValue::from_str(&format!("Bearer {}", self.server.token()))
                 .map_err(transport_error)?;
         credential.set_sensitive(true);
-        let message = hyper::Request::post(CALL_PATH)
+        let message = hyper::Request::post(route)
             .header("host", address.to_string())
             .header("authorization", credential)
             .header("content-type", "application/json")
@@ -122,19 +111,15 @@ impl Client {
     }
 
     /// 轮询当前进度和一批待决冲突，沿用终端的逐项选择和“后续全部”策略。
-    /// 入参：import 指明冲突队列；policy 保存调用方当前的默认选择。
+    /// 入参：direction 指明冲突队列；policy 保存调用方当前的默认选择。
     /// 返回值：无待决项或整批已提交为成功；异常：交互失败、明确中止或令牌过期均上抛。
     /// 注意事项：对已展示的同一批只提交一次。用户放弃时由外层请求取消，不能提交部分选择。
-    async fn control(&self, import: bool, policy: &mut ConflictPolicy) -> Result<()> {
-        let snapshot: Snapshot = self.call(Request::TransferProgress {}).await?;
+    async fn control(&self, direction: Direction, policy: &mut ConflictPolicy) -> Result<()> {
+        let snapshot: Snapshot = self.call(TRANSFER_PROGRESS, Empty {}).await?;
         super::transfer::progress(snapshot);
-        let poll = if import {
-            Request::PollImportConflicts {}
-        } else {
-            Request::PollExportConflicts {}
-        };
-        let Some(ConflictBatch { id, conflicts, .. }) =
-            self.call::<Option<ConflictBatch>>(poll).await?
+        let Some(ConflictBatch { id, conflicts, .. }) = self
+            .call::<Option<ConflictBatch>>(TRANSFER_CONFLICTS, Conflicts { direction })
+            .await?
         else {
             return Ok(());
         };
@@ -152,11 +137,14 @@ impl Client {
                 action,
             });
         }
-        self.call(if import {
-            Request::ResolveImportConflicts { id, resolutions }
-        } else {
-            Request::ResolveExportConflicts { id, resolutions }
-        })
+        self.call(
+            TRANSFER_RESOLVE_CONFLICTS,
+            ResolveConflicts {
+                direction,
+                id,
+                resolutions,
+            },
+        )
         .await
     }
 }
@@ -172,9 +160,12 @@ pub struct CliContainer {
 /// 注意事项：未解锁时不读取密钥；服务返回的目录只作展示，不作为后续操作的身份凭据。
 pub fn resolve_veil(input: &str) -> Result<CliContainer> {
     let client = Client::new()?;
-    let container: ContainerView = client.command(Command::PrepareContainer {
-        selector: input.into(),
-    })?;
+    let container: ContainerView = client.command(
+        CONTAINER_RESOLVE_PREPARE,
+        Selector {
+            selector: input.into(),
+        },
+    )?;
     if let Some(path) = container.recovered_link.as_deref() {
         crate::hints::show_link_recovery_hint(path);
     }
@@ -191,93 +182,144 @@ impl CliContainer {
         &self.container.directory
     }
 
-    /// 每个动作携带同一定位令牌和本次输入的口令，不在客户端缓存解锁结果。
-    fn operation(&self, password: &str, task: ContainerTask) -> Command {
-        Command::Operate {
+    /// 仅借用实例内的定位令牌，本次使用的口令随编码参数清零。
+    fn credentials(&self, password: &str) -> Credentials {
+        Credentials {
             id: self.container.id.clone(),
             password: password.into(),
-            task,
         }
     }
 
     /// 读取容器统计与文件展示摘要，不获取原始密钥。
     pub(super) fn info(&self, password: &str) -> Result<InfoView> {
         self.client
-            .command(self.operation(password, ContainerTask::Info {}))
+            .command(CONTAINER_INFO, self.credentials(password))
     }
     /// 取得目录树和交互终端需要的只读信息。
     pub(super) fn read_meta(&self, password: &str) -> Result<MetadataView> {
         self.client
-            .command(self.operation(password, ContainerTask::Metadata {}))
+            .command(CONTAINER_METADATA, self.credentials(password))
     }
     /// 列出文件摘要，排序与时间格式化留在终端。
     pub(super) fn list_files(&self, password: &str) -> Result<Vec<FileSummary>> {
-        self.client
-            .command(self.operation(password, ContainerTask::List {}))
+        self.client.command(FILE_LIST, self.credentials(password))
     }
     /// 查询规范化后的逻辑路径类型。
     pub(super) fn path_kind(&self, path: &str, password: &str) -> Result<ContainerPathKind> {
-        self.client
-            .command(self.operation(password, ContainerTask::PathKind { path: path.into() }))
+        self.client.command(
+            FILE_EXISTS,
+            LogicalPath {
+                id: self.container.id.clone(),
+                password: password.into(),
+                path: path.into(),
+            },
+        )
     }
-    /// 删除并返回实际命中的节点类型。
+    /// 删除并返回实际命中的节点类型，必须使用已定位容器的完整参数。
     pub(super) fn remove_path(&self, path: &str, password: &str) -> Result<RemovedPathKind> {
-        self.client
-            .command(self.operation(password, ContainerTask::Remove { path: path.into() }))
+        self.client.command(
+            FILE_DELETE,
+            Delete::Mapped(LogicalPath {
+                id: self.container.id.clone(),
+                password: password.into(),
+                path: path.into(),
+            }),
+        )
     }
-    /// 返回移动后的最终路径，避免在客户端重复推导目标名称。
+    /// 返回实际目标路径，避免在客户端重复推导目标名称。
     pub(super) fn move_path(
         &self,
         from: &str,
         to: &str,
         password: &str,
     ) -> Result<(MovedPathKind, String)> {
-        self.client.command(self.operation(
-            password,
-            ContainerTask::Move {
+        self.client.command(
+            FILE_MOVE,
+            MovePath {
+                id: self.container.id.clone(),
+                password: password.into(),
                 from: from.into(),
                 to: to.into(),
             },
-        ))
+        )
     }
-    /// 变更口令，full 指示是否轮换数据密钥。
+    /// full 指示是否轮换数据密钥，新旧口令均在编码后清零。
     pub(super) fn change_password(&self, old: &str, new: &str, full: bool) -> Result<()> {
-        self.client.command(self.operation(
-            old,
-            ContainerTask::ChangePassword {
+        self.client.command(
+            CONTAINER_CHANGE_PASSWORD,
+            ChangePassword {
+                id: self.container.id.clone(),
+                password: old.into(),
                 new: new.into(),
                 full,
             },
-        ))
+        )
     }
 
-    /// 一次提交导入或导出，在等待结果期间用其他连接接收进度并处理冲突。
-    /// 入参：password 为本次口令，task 只含源和目标路径，policy 为命令行冲突策略。
-    /// 返回值：真实完成统计；异常：用户主动中止时优先保留决策原因。
-    /// 注意事项：主请求固定在同一 Future，定时器触发不会再次提交；取消不回滚已完成文件。
-    pub(super) fn transfer(
+    /// 保留来源相对路径与用户给出的末尾分隔符，由服务解释目标。
+    pub(super) fn import(
         &self,
         password: &str,
-        task: ContainerTask,
+        source: &str,
+        destination: Option<&str>,
         policy: &mut ConflictPolicy,
     ) -> Result<TransferResult> {
-        let import = matches!(task, ContainerTask::Import { .. });
-        let command = self.operation(password, task);
+        self.transfer(
+            FILE_IMPORT_MAPPED,
+            ImportMapped {
+                id: self.container.id.clone(),
+                password: password.into(),
+                source: source.into(),
+                destination: destination.map(Into::into),
+            },
+            Direction::Import,
+            policy,
+        )
+    }
+    /// 使用导出方向的冲突队列，目标位置由服务复核。
+    pub(super) fn export(
+        &self,
+        password: &str,
+        name: &str,
+        destination: &str,
+        policy: &mut ConflictPolicy,
+    ) -> Result<TransferResult> {
+        self.transfer(
+            FILE_EXPORT_MAPPED,
+            ExportMapped {
+                id: self.container.id.clone(),
+                password: password.into(),
+                name: name.into(),
+                destination: destination.into(),
+            },
+            Direction::Export,
+            policy,
+        )
+    }
+
+    /// 主请求只提交一次。进度及决议使用其他连接，决定中止时先请求取消，再返回用户选择。
+    fn transfer(
+        &self,
+        route: &'static str,
+        params: impl serde::Serialize,
+        direction: Direction,
+        policy: &mut ConflictPolicy,
+    ) -> Result<TransferResult> {
         self.client.runtime.block_on(async {
-            let main = self.client.call(Request::Command { command });
+            let main = self.client.call(route, params);
             tokio::pin!(main);
             loop {
                 tokio::select! {
                     result = &mut main => {
                         // 最后一次查询只用于刷新终端，不能把已完成的传输改判为失败。
-                        if let Ok(snapshot) = self.client.call(Request::TransferProgress {}).await {
+                        if let Ok(snapshot) = self.client.call(TRANSFER_PROGRESS,Empty{}).await {
                             super::transfer::progress(snapshot);
                         }
                         return result;
                     }
                     _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                        if let Err(cause) = self.client.control(import, policy).await {
-                            let _ = self.client.call::<bool>(Request::CancelTransfer {}).await;
+                        if let Err(cause) = self.client.control(direction, policy).await {
+                            let _ = self.client.call::<bool>(TRANSFER_CANCEL,Empty{}).await;
                             return Err(cause);
                         }
                     }

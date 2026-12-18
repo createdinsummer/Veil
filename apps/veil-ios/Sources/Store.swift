@@ -107,7 +107,7 @@ import ImageIO
     /// 异常：服务或解码失败向上抛。
     /// 注意事项：不按generation过滤；主线程await期间仍可执行其他操作，结果可能覆盖较新的空间视图。
     private func reload() async throws {
-        spaces = try await client.json(NativeRequest(operation: "list_spaces"))
+        spaces = try await client.json(NativeRequest(route: .spaceList))
         if !spaces.contains(where: { $0.id == selectedSpace }) { selectedSpace = spaces.first(where: { $0.isDefault })?.id ?? spaces.first?.id ?? "" }
     }
     /// 在非busy时刷新登记可用性，必要时锁定不再可见的已登记容器。
@@ -162,7 +162,7 @@ import ImageIO
     /// 异常：服务错误由run处理。
     /// 注意事项：按名称find选中，不以独立新ID回包；若票据过期，空间仍可能已经创建。
     func createSpace(_ name: String) async { await run { ticket in
-        let items: [Space] = try await self.client.json(NativeRequest(operation: "create_space", name: name))
+        let items: [Space] = try await self.client.json(NativeRequest(route: .spaceCreate, name: name))
         // 会话未失效才写回；优先选中刚创建的空间。
         guard ticket == self.generation else { return }; self.spaces = items; self.selectedSpace = items.first(where: { $0.name == name })?.id ?? self.selectedSpace
     } }
@@ -175,7 +175,7 @@ import ImageIO
         var deleted = false
         await run { ticket in
             let items: [Space] = try await self.client.json(
-                NativeRequest(operation: "delete_container", id: item.id)
+                NativeRequest(route: .containerDelete, id: item.id)
             )
             guard ticket == self.generation else { return }
             // 删除的正是当前解锁容器：清空浏览、预览、缩略图等一切残留。
@@ -208,7 +208,7 @@ import ImageIO
                 || openContainer.map { URL(fileURLWithPath: $0.path).deletingLastPathComponent().path == space.path } == true
             // 可用空间删磁盘数据；不可用空间只删 app.db 里的登记记录。
             let items: [Space] = try await self.client.json(
-                NativeRequest(operation: space.isAvailable ? "delete_space" : "delete_space_record", id: space.id)
+                NativeRequest(route: space.isAvailable ? .spaceDelete : .spaceDeleteRecord, id: space.id)
             )
             guard ticket == self.generation else { return }
             // 解锁中的容器随空间一起没了：清空全部浏览状态。
@@ -252,13 +252,13 @@ import ImageIO
             let request: NativeRequest
             // 按场景拼装对应的服务请求。
             switch form {
-            case .create(let space): request = NativeRequest(operation: "create_container", space: space, name: name, password: password)
-            case .open(let path, _): request = NativeRequest(operation: "open_container", password: password, path: path)
-            case .importPackage(let path, let space): request = NativeRequest(operation: TransferOperation.importPackage.rawValue, space: space, password: password, path: path)
+            case .create(let space): request = NativeRequest(route: .containerCreate, space: space, name: name, password: password)
+            case .open(let path, _): request = NativeRequest(route: .containerOpen, password: password, path: path)
+            case .importPackage(let path, let space): request = NativeRequest(route: .packageUnpack, space: space, password: password, path: path)
             }
             let result: ContainerSnapshot = try await self.client.json(request)
             // 服务端已解锁容器但界面会话已失效（例如中途锁定）：回锁服务端，不留未锁定会话。
-            guard ticket == self.generation else { try await self.client.execute(NativeRequest(operation: "lock")); return }
+            guard ticket == self.generation else { try await self.client.execute(NativeRequest(route: .containerLock)); return }
             self.container = result; self.directory = ""; success = true
             try await self.reload()
         }
@@ -275,7 +275,7 @@ import ImageIO
         thumbnails.removeAll(); textThumbnails.removeAll(); thumbnailTasks.removeAll(); thumbnailFailures.removeAll()
         _ = await client.cancelTransfer()
         // 等待Rust清主会话；不撤回在途密码副本。失败记录并显示，界面保持清空。
-        do { try await client.execute(NativeRequest(operation: "lock")) } catch { AppLog.capture(error); self.error = error.localizedDescription }
+        do { try await client.execute(NativeRequest(route: .containerLock)) } catch { AppLog.capture(error); self.error = error.localizedDescription }
     }
     /// 冲突页顶部的进度说明文字：已完成数 / 总数与百分比，扫描未完成时注明总数仍在增长。
     var importProgressDescription: String? {
@@ -321,7 +321,7 @@ import ImageIO
         while !Task.isCancelled, ticket == generation {
             do {
                 // 按方向选择对应的轮询操作。
-                let batch: ImportInspection? = try await client.json(NativeRequest(operation: exporting ? "poll_export_conflicts" : "poll_import_conflicts"))
+                let batch: ImportInspection? = try await client.json(NativeRequest(route: .transferConflicts, direction: exporting ? .exporting : .importing))
                 if let batch {
                     // 服务端返回冲突批次：先把批次挂到界面上，再用 continuation 挂起等待用户选择。
                     guard ticket == generation, !Task.isCancelled else { return }
@@ -336,7 +336,7 @@ import ImageIO
                     guard ticket == generation, !Task.isCancelled else { return }
                     guard let resolutions else { _ = await client.cancelTransfer(); return }
                     // 把裁决结果提交给服务端继续传输。
-                    try await client.execute(NativeRequest(operation: exporting ? "resolve_export_conflicts" : "resolve_import_conflicts", id: batch.id, resolutions: resolutions))
+                    try await client.execute(NativeRequest(route: .transferResolveConflicts, direction: exporting ? .exporting : .importing, id: batch.id, resolutions: resolutions))
                 }
             } catch { AppLog.capture(error);
                 // 轮询失败即中止本次传输，并把错误反馈给用户。
@@ -368,7 +368,7 @@ import ImageIO
         defer { conflicts.cancel(); progress.cancel(); completeImportReview(nil); importStatus = nil; importProgress = nil }
         do {
             // 按类型浏览时不带目录参数，按路径浏览时导入到当前目录。
-            let result: ContainerSnapshot = try await client.json(NativeRequest(operation: "stream_import_files", sources: urls.map(\.path), directory: mode == .path ? directory : ""))
+            let result: ContainerSnapshot = try await client.json(NativeRequest(route: .fileImportStream, sources: urls.map(\.path), directory: mode == .path ? directory : ""))
             if ticket == generation {
                 container = result
                 // 成功后用最终进度生成“完成 / 跳过”提示。
@@ -377,7 +377,7 @@ import ImageIO
         } catch {
             // 失败时先尝试刷新容器快照，保留已导入的文件列表。
             if ticket == generation,
-               let refreshed: ContainerSnapshot = try? await client.json(NativeRequest(operation: "refresh")), ticket == generation { container = refreshed }
+               let refreshed: ContainerSnapshot = try? await client.json(NativeRequest(route: .containerRefresh)), ticket == generation { container = refreshed }
             // 用户主动取消：给出温和的中止提示而不是错误弹窗。
             if let progress = await client.transferProgress(), ticket == generation, progress.phaseKind == .cancelled {
                 notice = "导入已中止，已完成 \(progress.completed_files) 个文件（其中跳过 \(progress.skipped_files) 个）"
@@ -450,7 +450,7 @@ import ImageIO
             defer { AppLog.attempt({ try FileManager.default.removeItem(at: folder) }) }
             // 让服务把解密后的文件副本写到这个临时目录。
             let url = folder.appendingPathComponent(file.leafName)
-            try await client.execute(NativeRequest(operation: "export_preview", name: file.name, destination: url.path))
+            try await client.execute(NativeRequest(route: .filePreviewExport, name: file.name, destination: url.path))
             guard ticket == generation, !Task.isCancelled else { return }
             if isText {
                 // 文本：读出来解码后取前 300 字作为缩略内容。
@@ -503,7 +503,7 @@ import ImageIO
         let parent = directory
         await run { ticket in
             let result: ContainerSnapshot = try await self.client.json(
-                NativeRequest(operation: "create_directory", name: name, directory: parent)
+                NativeRequest(route: .fileCreateDirectory, name: name, directory: parent)
             )
             guard ticket == self.generation else { return }
             self.container = result
@@ -517,7 +517,7 @@ import ImageIO
     /// 异常：服务失败由run记录。
     /// 注意事项：已提交删除不因票据变化或后续错误回滚；物理回收异步尽力，UI不保证已无磁盘残留。
     func remove(_ item: BrowserEntry) async { await run { ticket in
-        let result: ContainerSnapshot = try await self.client.json(NativeRequest(operation: "remove_path", name: item.path))
+        let result: ContainerSnapshot = try await self.client.json(NativeRequest(route: .fileDelete, name: item.path))
         if ticket == self.generation { self.container = result }
     } }
     /// 发起流式导出并配套冲突轮询和进度订阅。
@@ -537,7 +537,7 @@ import ImageIO
             }
         }
         defer { conflicts.cancel(); progress.cancel(); completeImportReview(nil); importStatus = nil; importProgress = nil }
-        try await client.execute(NativeRequest(operation: "stream_export_files", names: names, destination: destination.path))
+        try await client.execute(NativeRequest(route: .fileExportStream, names: names, destination: destination.path))
     }
 
     /// 将所选文件/目录导出到用户给定目录，并显示成功/跳过数量。
@@ -596,7 +596,7 @@ import ImageIO
         let destination = folder.appendingPathComponent(filename)
         // 单文件走流式导出；整容器走服务端打包（export_package）。
         if let file { try await self.streamExport([file.name], to: destination, ticket: ticket) }
-        else { try await self.client.execute(NativeRequest(operation: TransferOperation.exportPackage.rawValue, destination: destination.path)) }
+        else { try await self.client.execute(NativeRequest(route: .packagePack, destination: destination.path)) }
         // 读出成品交给系统导出面板。
         let data = try Data(contentsOf: destination)
         if ticket == self.generation { self.export = ExportItem(name: filename, document: ExportDocument(data: data)) }
@@ -619,7 +619,7 @@ import ImageIO
         defer { if !retained { AppLog.attempt({ try FileManager.default.removeItem(at: folder) }) } }
         // 服务端把解密后的文件副本写到临时目录。
         let url = folder.appendingPathComponent(file.leafName)
-        try await self.client.execute(NativeRequest(operation: "export_preview", name: file.name, destination: url.path))
+        try await self.client.execute(NativeRequest(route: .filePreviewExport, name: file.name, destination: url.path))
         guard ticket == self.generation else { return }
         if isImage || isVideo {
             // 图片 / 视频交给文件 URL 预览，临时目录由 PreviewItem 接管，关闭预览时删除。

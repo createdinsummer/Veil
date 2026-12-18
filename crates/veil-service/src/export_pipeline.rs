@@ -19,7 +19,7 @@ use crate::{
         invalid,
         locks::{self, LeaseGuard, LockMode},
     },
-    transfer_conflicts::{ConflictQueue, ConflictView, Waiting},
+    transfer::queue::{ConflictQueue, ConflictView, Waiting},
     veil_ops::{LockedDirectory, VeilManager, normalize_veil_dir},
 };
 use std::{

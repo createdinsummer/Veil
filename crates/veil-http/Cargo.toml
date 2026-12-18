@@ -19,6 +19,7 @@ http-body-util = "0.1"
 tokio = { version = "1", features = ["rt", "net", "sync", "time", "macros"] }
 # 请求解析与进度事件编码。
 serde_json = "1"
+serde = "1"
 # 每个实例独立生成一份随机凭证；固定长度比对，析构时清零自有凭证。
 getrandom = "0.2"
 hex = "0.4"

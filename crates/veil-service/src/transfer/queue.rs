@@ -5,19 +5,13 @@
 //! 给用户的批次（displayed）→ 用户选择后的已解决区（resolved）。全程有
 //! 上限（WAIT_LIMIT），防止批量导入时冲突项无限堆积占满内存；队列容量
 //! 由 core 的有界队列保证，展示批次与选择规则由服务层管理。
-use crate::{
-    error::Result,
-    session::{SessionImportAction, SessionImportResolution},
-    storage::invalid,
-};
-
+use crate::{error::Result, session::SessionImportAction, storage::invalid};
 use std::sync::Mutex;
 use veil_core::{progress, queue::BoundedQueue};
 // 待确认＋展示中＋已解决的总上限：超过则拒绝继续接收新任务。
 const WAIT_LIMIT: usize = 128;
-// 每次展示给用户的冲突数量上限（一屏可见的数量）。
-const DISPLAY_LIMIT: usize = 32;
 pub use veil_protocol::command::{ConflictBatch, ConflictView};
+
 /// 一个等待用户决策的传输任务：工作负载＋展示视图＋用户已做的选择。
 pub(crate) struct Waiting<W> {
     /// 被挂起的业务工作 W，导入/导出各自定义来源与目标；收到决定后取回继续检查，不是已提交结果。
@@ -27,14 +21,15 @@ pub(crate) struct Waiting<W> {
     /// 用户的选择；None 表示尚未决策。
     pub action: Option<SessionImportAction>,
 }
+
 /// 冲突决策状态机：三块队列共同组成整个有界流程。
-struct Decisions<W> {
+pub(super) struct Decisions<W> {
     /// 待展示队列：新冲突先到这里排队。
-    pending: BoundedQueue<Waiting<W>>,
+    pub(super) pending: BoundedQueue<Waiting<W>>,
     /// 已解决队列：用户选完后等传输流水线取回继续执行。
-    resolved: BoundedQueue<Waiting<W>>,
+    pub(super) resolved: BoundedQueue<Waiting<W>>,
     /// 当前展示中的批次：令牌＋任务列表；未决期间不展示新批次。
-    displayed: Option<(String, Vec<Waiting<W>>)>,
+    pub(super) displayed: Option<(String, Vec<Waiting<W>>)>,
 }
 impl<W> Default for Decisions<W> {
     /// 功能：初始化一次传输的冲突决策状态，让待确认和已解决任务分别排队。
@@ -62,8 +57,9 @@ impl<W> Decisions<W> {
             + self.displayed.as_ref().map_or(0, |(_, tasks)| tasks.len())
     }
 }
+
 /// 队列容量由 core 保证；展示批次、用户选择和版本依据由服务层管理。
-pub(crate) struct ConflictQueue<W>(Mutex<Decisions<W>>);
+pub(crate) struct ConflictQueue<W>(pub(super) Mutex<Decisions<W>>);
 impl<W> Default for ConflictQueue<W> {
     /// 功能：为一次文件传输创建可跨线程共享的冲突决策容器。
     /// 入参：无。
@@ -75,92 +71,6 @@ impl<W> Default for ConflictQueue<W> {
     }
 }
 impl<W> ConflictQueue<W> {
-    /// 功能：为交互端提供当前需要决策的一批冲突，没有展示批次时领取待确认队列的有序前缀。
-    /// 入参：self: &`ConflictQueue<W>`；total_files: u64 为调用方当前已知文件总数，供展示，不用于队列完整性检查。
-    /// 返回值：有任务时 Some(ConflictBatch)，每批最多 32 条；无任务为 None。已有展示批次复用令牌与冲突列表，总数字段使用本次传值。
-    /// 异常：队列接收错误按空列表处理；外层状态锁中毒时取回状态，生成随机批次 ID 依赖底层随机源，失败可 panic。
-    /// 注意事项：只是移动到展示态，不执行工作或替用户选择；等待互斥锁可能短暂阻塞，重复轮询不创建第二份展示批次。
-    pub fn poll(&self, total_files: u64) -> Option<ConflictBatch> {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        // 没有展示中的批次时，从待确认队列取最多 DISPLAY_LIMIT 条形成新批次。
-        if state.displayed.is_none() {
-            let tasks = state
-                .pending
-                .try_recv_batch(DISPLAY_LIMIT)
-                .unwrap_or_default();
-            // 待确认队列为空：没有冲突可展示。
-            if tasks.is_empty() {
-                return None;
-            }
-            // 给新批次发放随机令牌，进入「展示中」状态。
-            state.displayed = Some((crate::storage::id(), tasks));
-        }
-        // 返回当前批次（重复轮询返回同一批，直到 resolve 完成）。
-        let (id, tasks) = state.displayed.as_ref().unwrap();
-        Some(ConflictBatch {
-            id: id.clone(),
-            total_files,
-            conflicts: tasks.iter().map(|task| task.view.clone()).collect(),
-        })
-    }
-    /// 功能：校验用户对当前全部冲突的选择，再把对应挂起工作转入已决队列供流水线继续。
-    /// 入参：self: &`ConflictQueue<W>`；id: &str 为当前展示批次令牌；resolutions: `Vec<SessionImportResolution>` 为每个目标的 Skip/Overwrite 选择，取得列表所有权。
-    /// 返回值：全部选择合法并入已决队列后 Ok(())。
-    /// 异常：状态锁中毒、令牌过期、目标不在批次、重复/漏选、目录或附带错误项选择覆盖、已决队列发送失败均返回 InvalidFormat。
-    /// 注意事项：校验完成前保留展示批次；后续真正发送若失败，展示态已被取走，不自动还原或重投工作。
-    /// 目标以完整字符串作键，同一批次任务应有互异目标；本方法不取消整传输，也不代替提交时的版本/资源再验证。
-    pub fn resolve(&self, id: &str, resolutions: Vec<SessionImportResolution>) -> Result<()> {
-        let mut state = self.0.lock().map_err(|_| invalid("传输选择状态不可用"))?;
-        // 令牌必须匹配当前展示中的批次，否则视为过期选择。
-        let (_, tasks) = state
-            .displayed
-            .as_ref()
-            .filter(|(token, _)| token == id)
-            .ok_or_else(|| invalid("这批传输选择已失效"))?;
-        // 把用户选择按目标路径建表；目标不重复、且必须都在本批次内。
-        // choices 的键为本批目标完整字符串，值为该目标唯一动作；用它同时排除重复回答和检测漏选。
-        let mut choices = std::collections::HashMap::new();
-        for resolution in resolutions {
-            if !tasks
-                .iter()
-                .any(|task| task.view.target == resolution.target)
-                || choices
-                    .insert(resolution.target, resolution.action)
-                    .is_some()
-            {
-                return Err(invalid("传输选择无效"));
-            }
-        }
-        // 必须给本批次每条冲突都做出选择，不允许漏选。
-        if choices.len() != tasks.len() {
-            return Err(invalid("请处理当前批次的全部冲突"));
-        }
-        // 「覆盖」只允许用于普通文件且无错误：目录与出错项只能跳过/取消。
-        for task in tasks {
-            if matches!(
-                choices.get(&task.view.target),
-                Some(SessionImportAction::Overwrite)
-            ) && (task.view.is_directory || task.view.error.is_some())
-            {
-                return Err(invalid("无法覆盖该目标，请跳过或取消"));
-            }
-        }
-        // 校验全部通过：批次出列，把选择写回每个任务。
-        let (_, tasks) = state.displayed.take().unwrap();
-        let tasks = tasks
-            .into_iter()
-            .map(|mut task| {
-                task.action = choices.remove(&task.view.target);
-                task
-            })
-            .collect();
-        // 转入已解决队列，等待流水线重新核对并继续；此时展示态已取走，若内部发送异常不会把原批次恢复回来。
-        state
-            .resolved
-            .try_send_batch(tasks)
-            .map_err(|_| invalid("已选择任务队列超出容量"))?;
-        Ok(())
-    }
     /// 功能：读取一次传输中尚占用冲突容量的任务总量，供检查阶段决定是否继续接收新冲突。
     /// 入参：self: &`ConflictQueue<W>`。
     /// 返回值：usize，含待确认、已展示与已决待取回三段任务。

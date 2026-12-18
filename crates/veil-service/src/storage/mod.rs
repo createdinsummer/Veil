@@ -232,3 +232,5 @@ static TEST_CLOCK_OFFSET: std::sync::atomic::AtomicI64 = std::sync::atomic::Atom
 pub fn set_test_clock_offset(millis: i64) {
     TEST_CLOCK_OFFSET.store(millis, std::sync::atomic::Ordering::SeqCst);
 }
+
+pub(crate) mod space_records;

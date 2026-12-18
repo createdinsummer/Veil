@@ -6,6 +6,7 @@
 //! 2. 跨进程检查（core 系统检查）：确认对方进程实例是否已退出；
 //! 3. 本机回环查询（transport）：通过对方进程的带凭证端点，委托它查询
 //!    自己登记簿里的线程/任务。
+//!
 //! 查询规则：只有确认原持有者已结束才返回 Dead；缺记录、超时、权限不足
 //! 一律返回 Unknown，按租约到期处理，绝不无凭据地回收。
 
@@ -22,6 +23,23 @@ use std::future::Future;
 use std::io;
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+/// 供本机 Rust 调用方查询租约持有者，沿用执行服务的超时与 Unknown 语义。
+/// 查询不改变租约，无法取得本进程执行身份时返回初始化错误。
+pub(crate) fn check(
+    service: &crate::VeilService,
+    owner: &ExecutionOwner,
+    endpoint: Option<&ExecutionEndpoint>,
+    timeout: Duration,
+) -> Result<Liveness, crate::ServiceError> {
+    service.run("CheckExecution", || {
+        let execution = ExecutionService::global().map_err(|source| crate::ServiceError::Io {
+            operation: "无法初始化执行上下文",
+            source,
+        })?;
+        Ok(execution.check_owner(owner, endpoint, timeout))
+    })
+}
 
 /// 执行服务：本进程的执行身份与状态查询的统一入口。
 ///

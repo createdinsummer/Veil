@@ -1839,6 +1839,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "serde",
  "serde_json",
  "subtle",
  "tempfile",
@@ -1871,6 +1872,7 @@ version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]

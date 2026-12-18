@@ -296,6 +296,7 @@ enum ComparisonGuard<'a> {
     /// 借用调用方目录租约 + 目录 ID（凭证从聚合守卫中筛选）。
     Directory(&'a LeaseGuard, &'a str),
 }
+
 impl ComparisonGuard<'_> {
     /// 取得比较实际使用的租约凭证快照，供读后验证或写缓存。
     /// 入参：self（&ComparisonGuard）为自持文件守卫或借用目录守卫。

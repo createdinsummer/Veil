@@ -7,7 +7,6 @@
 
 use crate::error::Result;
 use colored::Colorize;
-use veil_protocol::command::ContainerTask;
 
 /// 通过共享导出流水线解密一个选定文件或目录，终端同步处理冲突和进度。
 /// 入参：veil_name为选择器；file_name（`Option<&str>`）须Some内部路径；output（&str）为本地目标；password为可选显式密码；conflict_policy为Ask/Error/Skip/Overwrite，交互可改后续策略。
@@ -39,14 +38,7 @@ pub fn run(
     let password = password_str.expose_secret();
 
     // 复用服务层导出流水线，终端负责进度展示与冲突选择。
-    let result = resolved.transfer(
-        password,
-        ContainerTask::Export {
-            name: file_name.into(),
-            destination: output.into(),
-        },
-        &mut conflict_policy,
-    )?;
+    let result = resolved.export(password, file_name, output, &mut conflict_policy)?;
     if result.skipped_files > 0 {
         crate::outln!("已跳过 {} 个文件", result.skipped_files);
     }

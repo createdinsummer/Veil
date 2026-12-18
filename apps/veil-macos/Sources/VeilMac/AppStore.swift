@@ -255,16 +255,16 @@ final class AppStore: ObservableObject {
         await perform { _ in
             // 先取空间/最近记录目录，再逐项读回设置（与 CLI 共用 app.db 的键）。
             try await self.reloadCatalog()
-            let layout: String = try await self.client.json(NativeRequest(operation: "get_preference", key: "layout"))
-            let mode: String = try await self.client.json(NativeRequest(operation: "get_preference", key: "view_mode"))
-            let cache: Double = try await self.client.json(NativeRequest(operation: "get_preference", key: "unlock_cache_seconds"))
-            let interval: Int = try await self.client.json(NativeRequest(operation: "get_preference", key: "import_commit_interval_seconds"))
-            let count: Int = try await self.client.json(NativeRequest(operation: "get_preference", key: "import_commit_count"))
-            let hint: String = try await self.client.json(NativeRequest(operation: "get_preference", key: "hint_level"))
-            let device: String? = try await self.client.json(NativeRequest(operation: "get_system_setting", key: "device_id"))
+            let layout: String = try await self.client.json(NativeRequest(route: .settingsGet, key: "layout"))
+            let mode: String = try await self.client.json(NativeRequest(route: .settingsGet, key: "view_mode"))
+            let cache: Double = try await self.client.json(NativeRequest(route: .settingsGet, key: "unlock_cache_seconds"))
+            let interval: Int = try await self.client.json(NativeRequest(route: .settingsGet, key: "import_commit_interval_seconds"))
+            let count: Int = try await self.client.json(NativeRequest(route: .settingsGet, key: "import_commit_count"))
+            let hint: String = try await self.client.json(NativeRequest(route: .settingsGet, key: "hint_level"))
+            let device: String? = try await self.client.json(NativeRequest(route: .settingsSystem, key: "device_id"))
             // 打开方式登记可能尚未创建过，读取失败按空处理。
             let openWith: [String: String] = (try? await self.client.json(
-                NativeRequest(operation: "get_preference", key: "external_open_defaults"))) ?? [:]
+                NativeRequest(route: .settingsGet, key: "external_open_defaults"))) ?? [:]
             self.layout = FileLayout(rawValue: layout) ?? .grid
             self.browseMode = BrowseMode(rawValue: mode) ?? .type
             self.unlockCacheSeconds = Int(cache.rounded())
@@ -324,7 +324,7 @@ final class AppStore: ObservableObject {
                        minimumDelayElapsed, (enoughProgress || maximumDelayReached) {
                         lastContainerRefresh = now
                         let ticket = generation
-                        if let view: ContainerSnapshot = try? await client.json(NativeRequest(operation: "refresh")), ticket == generation, !Task.isCancelled {
+                        if let view: ContainerSnapshot = try? await client.json(NativeRequest(route: .containerRefresh)), ticket == generation, !Task.isCancelled {
                             container = view
                             lastRefreshedCompleted = progress.completedFiles
                         }
@@ -405,8 +405,8 @@ final class AppStore: ObservableObject {
     /// 异常：服务/解码错误向上抛。
     /// 注意事项：两次查询非同一快照，spaces写入后recents仍可能失败；没有generation检查，await期间可被会话变化交错。
     private func reloadCatalog() async throws {
-        spaces = try await client.json(NativeRequest(operation: "list_spaces"))
-        recents = try await client.json(NativeRequest(operation: "list_recents"))
+        spaces = try await client.json(NativeRequest(route: .spaceList))
+        recents = try await client.json(NativeRequest(route: .containerRecent))
         if !spaces.contains(where: { $0.id == selectedSpaceID }) { selectedSpaceID = activeSpace?.id ?? "" }
     }
 
@@ -470,7 +470,7 @@ final class AppStore: ObservableObject {
         defer { pendingOperations -= 1 }
         _ = await client.cancelTransfer()
         do {
-            try await client.execute(NativeRequest(operation: "lock"))
+            try await client.execute(NativeRequest(route: .containerLock))
             return true
         } catch { AppLog.capture(error);
             self.error = error.localizedDescription
@@ -509,10 +509,10 @@ final class AppStore: ObservableObject {
             pendingOperations += 1
             defer { pendingOperations -= 1 }
             do {
-                try await client.execute(NativeRequest(operation: "lock"))
+                try await client.execute(NativeRequest(route: .containerLock))
                 resetBrowser()
                 let view: ContainerSnapshot = try await client.json(
-                    NativeRequest(operation: "open_container", password: password, path: item.path)
+                    NativeRequest(route: .containerOpen, password: password, path: item.path)
                 )
                 container = view
                 form = nil
@@ -613,15 +613,15 @@ final class AppStore: ObservableObject {
         if form.isCreate && name.isEmpty { error = AppLog.validation("请输入容器名称"); return }
         await perform { ticket in
             // Rust 的会话仍负责真实的锁定与密码校验。
-            try await self.client.execute(NativeRequest(operation: "lock"))
+            try await self.client.execute(NativeRequest(route: .containerLock))
             guard ticket == self.generation else { return }
             self.container = nil
             self.resetBrowser()
             let request: NativeRequest
             switch form {
-            case .create(let space): request = NativeRequest(operation: "create_container", space: space, name: name, password: password)
-            case .open(let path, _): request = NativeRequest(operation: "open_container", password: password, path: path)
-            case .importPackage(let path, let space): request = NativeRequest(operation: TransferOperation.importPackage.rawValue, space: space, password: password, path: path)
+            case .create(let space): request = NativeRequest(route: .containerCreate, space: space, name: name, password: password)
+            case .open(let path, _): request = NativeRequest(route: .containerOpen, password: password, path: path)
+            case .importPackage(let path, let space): request = NativeRequest(route: .packageUnpack, space: space, password: password, path: path)
             }
             let view: ContainerSnapshot
             if case .importPackage = form {
@@ -634,7 +634,7 @@ final class AppStore: ObservableObject {
             }
             guard ticket == self.generation else {
                 // actor 调度不保证先进先出；即使锁定先于迟到的解锁执行，也须再次清理会话。
-                try await self.client.execute(NativeRequest(operation: "lock"))
+                try await self.client.execute(NativeRequest(route: .containerLock))
                 return
             }
             self.container = view
@@ -659,7 +659,7 @@ final class AppStore: ObservableObject {
         let scoped = directory?.startAccessingSecurityScopedResource() ?? false
         defer { if scoped { directory?.stopAccessingSecurityScopedResource() } }
         await perform { ticket in
-            let spaces: [Space] = try await self.client.json(NativeRequest(operation: "create_space", name: name, path: directory?.path))
+            let spaces: [Space] = try await self.client.json(NativeRequest(route: .spaceCreate, name: name, path: directory?.path))
             guard ticket == self.generation else { return }
             self.spaces = spaces
             self.showNewSpace = false
@@ -685,17 +685,17 @@ final class AppStore: ObservableObject {
                 self.container = nil
                 self.form = nil
                 self.resetBrowser()
-                try await self.client.execute(NativeRequest(operation: "lock"))
+                try await self.client.execute(NativeRequest(route: .containerLock))
                 guard ticket == self.generation else { return }
             }
             let spaces: [Space] = try await self.client.json(
-                NativeRequest(operation: "delete_container", id: item.id)
+                NativeRequest(route: .containerDelete, id: item.id)
             )
             guard ticket == self.generation else { return }
             self.unlockedPasswords.removeValue(forKey: item.id)
             self.spaces = spaces
             self.recents.removeAll { $0.id == item.id }
-            self.recents = try await self.client.json(NativeRequest(operation: "list_recents"))
+            self.recents = try await self.client.json(NativeRequest(route: .containerRecent))
             if !spaces.contains(where: { $0.id == self.selectedSpaceID }) {
                 self.selectedSpaceID = spaces.first(where: \.isDefault)?.id ?? spaces.first?.id ?? ""
             }
@@ -723,7 +723,7 @@ final class AppStore: ObservableObject {
             }
             // 空间目录不可访问（磁盘拔出）时只能删除登记记录，磁盘文件保留。
             let spaces: [Space] = try await self.client.json(
-                NativeRequest(operation: space.isAvailable ? "delete_space" : "delete_space_record", id: space.id)
+                NativeRequest(route: space.isAvailable ? .spaceDelete : .spaceDeleteRecord, id: space.id)
             )
             guard ticket == self.generation else { return }
             // 仅清此展示快照列出的容器密码；离线摘要为空或嵌套空间未列项时不代表全范围缓存已删。
@@ -731,7 +731,7 @@ final class AppStore: ObservableObject {
             self.spaces = spaces
             let deletedContainerIDs = Set(space.containers.map(\.id))
             self.recents.removeAll { deletedContainerIDs.contains($0.id) }
-            self.recents = try await self.client.json(NativeRequest(operation: "list_recents"))
+            self.recents = try await self.client.json(NativeRequest(route: .containerRecent))
             if !spaces.contains(where: { $0.id == self.selectedSpaceID }) {
                 self.selectedSpaceID = spaces.first(where: \.isDefault)?.id ?? spaces.first?.id ?? ""
             }
@@ -749,7 +749,7 @@ final class AppStore: ObservableObject {
     func refresh() async {
         await perform(allowDuringImport: true) { ticket in
             if self.container != nil {
-                let view: ContainerSnapshot = try await self.client.json(NativeRequest(operation: "refresh"))
+                let view: ContainerSnapshot = try await self.client.json(NativeRequest(route: .containerRefresh))
                 guard ticket == self.generation else { return }
                 self.container = view
             }
@@ -766,8 +766,8 @@ final class AppStore: ObservableObject {
     func savePreferences() async {
         let layout = layout.rawValue, mode = browseMode.rawValue
         do {
-            try await client.execute(NativeRequest(operation: "set_preference", key: "layout", value: .string(layout)))
-            try await client.execute(NativeRequest(operation: "set_preference", key: "view_mode", value: .string(mode)))
+            try await client.execute(NativeRequest(route: .settingsSet, key: "layout", value: .string(layout)))
+            try await client.execute(NativeRequest(route: .settingsSet, key: "view_mode", value: .string(mode)))
             settingsFeedback = "布局与浏览方式已保存"
         } catch { AppLog.capture(error); self.error = error.localizedDescription }
     }
@@ -781,7 +781,7 @@ final class AppStore: ObservableObject {
         let previous = unlockCacheSeconds
         unlockCacheSeconds = seconds
         do {
-            try await client.execute(NativeRequest(operation: "set_unlock_cache", seconds: seconds))
+            try await client.execute(NativeRequest(route: .settingsSet, key: "unlock_cache_seconds", value: .integer(seconds)))
             // 移除免密缓存映射，不保证Swift String的其他副本安全擦除。
             if seconds == 0 { unlockedPasswords.removeAll() }
             settingsFeedback = seconds == 0 ? "已关闭免密重开" : "免密时长已设为 \(unlockCacheDescription)"
@@ -801,7 +801,7 @@ final class AppStore: ObservableObject {
         let previous = importCommitIntervalSeconds
         importCommitIntervalSeconds = seconds
         do {
-            try await client.execute(NativeRequest(operation: "set_import_commit_interval", seconds: seconds))
+            try await client.execute(NativeRequest(route: .settingsSet, key: "import_commit_interval_seconds", value: .integer(seconds)))
             settingsFeedback = "导入提交间隔已设为 \(seconds) 秒"
         } catch {
             importCommitIntervalSeconds = previous
@@ -819,7 +819,7 @@ final class AppStore: ObservableObject {
         let previous = importCommitCount
         importCommitCount = count
         do {
-            try await client.execute(NativeRequest(operation: "set_import_commit_count", count: count))
+            try await client.execute(NativeRequest(route: .settingsSet, key: "import_commit_count", value: .integer(count)))
             settingsFeedback = "导入提交数量已设为 \(count) 条"
         } catch {
             importCommitCount = previous
@@ -837,7 +837,7 @@ final class AppStore: ObservableObject {
         let previous = hintLevel
         hintLevel = level
         do {
-            try await client.execute(NativeRequest(operation: "set_preference", key: "hint_level", value: .string(level.rawValue)))
+            try await client.execute(NativeRequest(route: .settingsSet, key: "hint_level", value: .string(level.rawValue)))
             settingsFeedback = "提示级别已设为「\(level.title)」"
         } catch {
             hintLevel = previous
@@ -853,7 +853,7 @@ final class AppStore: ObservableObject {
     /// 注意事项：保存成功后刷新失败不恢复旧默认；不走perform/generation保护，可能与其他刷新交错。
     func setDefaultSpace(_ id: String) async {
         do {
-            try await client.execute(NativeRequest(operation: "set_default_space", id: id))
+            try await client.execute(NativeRequest(route: .spaceSetDefault, id: id))
             try await reloadCatalog()
             settingsFeedback = "默认空间已更新"
         } catch {
@@ -930,7 +930,7 @@ final class AppStore: ObservableObject {
         var sticky: ImportAction?
         while !Task.isCancelled, ticket == generation {
             do {
-                let batch: ImportInspection? = try await client.json(NativeRequest(operation: exporting ? "poll_export_conflicts" : "poll_import_conflicts"))
+                let batch: ImportInspection? = try await client.json(NativeRequest(route: .transferConflicts, direction: exporting ? .exporting : .importing))
                 if let batch {
                     guard ticket == generation, !Task.isCancelled else { return }
                     self.conflictOperation = exporting ? "导出" : "导入"
@@ -965,7 +965,7 @@ final class AppStore: ObservableObject {
                         _ = await client.cancelTransfer()
                         return
                     }
-                    try await client.execute(NativeRequest(operation: exporting ? "resolve_export_conflicts" : "resolve_import_conflicts", id: batch.id, resolutions: resolutions))
+                    try await client.execute(NativeRequest(route: .transferResolveConflicts, direction: exporting ? .exporting : .importing, id: batch.id, resolutions: resolutions))
                     // 已选择统一处理时继续立即取下一批，不必等轮询间隔。
                     if sticky != nil { continue }
                 }
@@ -998,7 +998,7 @@ final class AppStore: ObservableObject {
             defer { conflicts.cancel(); self.completeImportReview(nil) }
             try await self.withTransferProgress("正在导入文件", operation: .importFile) {
                 do {
-                    let view: ContainerSnapshot = try await self.client.json(NativeRequest(operation: "stream_import_files", sources: urls.map(\.path), directory: destination))
+                    let view: ContainerSnapshot = try await self.client.json(NativeRequest(route: .fileImportStream, sources: urls.map(\.path), directory: destination))
                     guard ticket == self.generation else { return }
                     self.container = view
                     if let progress = await self.client.transferProgress(), ticket == self.generation {
@@ -1008,7 +1008,7 @@ final class AppStore: ObservableObject {
                     let progress = await self.client.transferProgress()
                     // 失败后尽力刷新一次目录，展示已入库的部分文件。
                     if ticket == self.generation,
-                       let refreshed: ContainerSnapshot = try? await self.client.json(NativeRequest(operation: "refresh")), ticket == self.generation { self.container = refreshed }
+                       let refreshed: ContainerSnapshot = try? await self.client.json(NativeRequest(route: .containerRefresh)), ticket == self.generation { self.container = refreshed }
                     // 用户主动中止：给出温和提示，不算错误。
                     if ticket == self.generation, let progress, progress.phaseKind == .cancelled {
                         self.notice = "导入已中止，已完成 \(progress.completedFiles) 个文件（其中跳过 \(progress.skippedFiles) 个）"
@@ -1035,7 +1035,7 @@ final class AppStore: ObservableObject {
         let parent = directory
         await perform { ticket in
             let view: ContainerSnapshot = try await self.client.json(
-                NativeRequest(operation: "create_directory", name: name, directory: parent)
+                NativeRequest(route: .fileCreateDirectory, name: name, directory: parent)
             )
             guard ticket == self.generation else { return }
             self.container = view
@@ -1287,7 +1287,7 @@ final class AppStore: ObservableObject {
         do {
             try await client.execute(
                 NativeRequest(
-                    operation: "set_preference", key: "external_open_defaults",
+                    route: .settingsSet, key: "external_open_defaults",
                     value: .map(rules)))
         } catch {
             openWithDefaults = previous
@@ -1545,7 +1545,7 @@ final class AppStore: ObservableObject {
             defer { conflicts.cancel(); self.completeImportReview(nil) }
             do {
                 try await self.withTransferProgress("正在导出文件", operation: .exportFile) {
-                    try await self.client.execute(NativeRequest(operation: "stream_export_files", names: names, destination: url.path))
+                    try await self.client.execute(NativeRequest(route: .fileExportStream, names: names, destination: url.path))
                 }
             } catch {
                 // 用户主动中止：提示已保留已导出的文件，不算错误。
@@ -1598,7 +1598,7 @@ final class AppStore: ObservableObject {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         await perform { ticket in
             try await self.withTransferProgress("正在导出加密备份", operation: .exportPackage) {
-                try await self.client.execute(NativeRequest(operation: TransferOperation.exportPackage.rawValue, destination: url.path))
+                try await self.client.execute(NativeRequest(route: .packagePack, destination: url.path))
                 if ticket == self.generation { self.notice = "加密备份已导出" }
             }
         }
@@ -1613,7 +1613,7 @@ final class AppStore: ObservableObject {
         guard let target = confirmedTarget ?? pendingDelete else { return }
         pendingDelete = nil
         await perform { ticket in
-            let view: ContainerSnapshot = try await self.client.json(NativeRequest(operation: "remove_path", name: target.path))
+            let view: ContainerSnapshot = try await self.client.json(NativeRequest(route: .fileDelete, name: target.path))
             guard ticket == self.generation else { return }
             self.closePreview()
             self.container = view

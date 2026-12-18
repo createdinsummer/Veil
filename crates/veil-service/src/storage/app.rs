@@ -678,25 +678,6 @@ impl AppStore {
             updated_at: time,
         })
     }
-    /// 功能：修改空间展示名称并记录更新时间，保持身份及容器归属不变。
-    /// 入参：self: &AppStore；identity: &str 为空间 ID；name: &str 为 trim 后非空新名称，原文本保存。
-    /// 返回值：恰好更新一条时 Ok(())。
-    /// 异常：空名称或影响行数不为 1 返回 InvalidFormat，SQL 失败传播数据库错误。
-    /// 注意事项：不要求名称全库唯一，不移动磁盘目录或刷新其他调用方已加载的 WorkConfig。
-    pub fn rename_space(&self, identity: &str, name: &str) -> Result<()> {
-        if name.trim().is_empty() {
-            return Err(invalid("空间名称不能为空"));
-        }
-        // 按稳定 ID 只改展示名称和更新时间，路径与容器归属保持原样；更新零行说明目标已不存在。
-        if self.conn.execute(
-            "UPDATE space_info SET name=?1,updated_at=?2 WHERE id=?3",
-            params![name, now(), identity],
-        )? != 1
-        {
-            return Err(invalid("空间不存在"));
-        }
-        Ok(())
-    }
     /// 功能：读取默认空间；尚未配置时原子登记一份默认共享空间和系统引用。
     /// 入参：self: &mut AppStore，为可开启写事务的应用库访问对象。
     /// 返回值：Ok(Space)，为 system_setting/default_space_id 指向的已登记空间；新建后提交并递归重读。
@@ -748,27 +729,6 @@ impl AppStore {
         tx.commit()?;
         // 提交后递归读取：上面读到的可能已不是最新状态。
         self.default_space()
-    }
-    /// 功能：将默认创建/展示入口切换到一个已登记空间。
-    /// 入参：self: &mut AppStore；identity: &str 为目标空间 ID。
-    /// 返回值：即时事务内确认存在并保存系统设置成功后 Ok(())。
-    /// 异常：目标不存在返回 InvalidFormat，查询、序列化、写入或提交失败传播 VeilError。
-    /// 注意事项：存在校验与引用写入同一事务，不自动检查该空间目录可访问，也不移动现有容器或改变其存储模式。
-    pub fn set_default_space(&mut self, identity: &str) -> Result<()> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // 引用有效性校验与写入在同一事务，防止引用被并发删除的空间。
-        if !tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM space_info WHERE id=?1)",
-            [identity],
-            |r| r.get::<_, bool>(0),
-        )? {
-            return Err(invalid("默认空间不存在"));
-        }
-        tx.execute("INSERT INTO system_setting VALUES ('default_space_id',?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",params![json(identity)?,now()])?;
-        tx.commit()?;
-        Ok(())
     }
     /// 功能：列出本机已知容器与空间的关联，支持侧栏展示及唯一定位。
     /// 入参：self: &AppStore；没有额外筛选条件。
@@ -836,33 +796,6 @@ impl AppStore {
         tx.commit()?;
         Ok(())
     }
-    /// 功能：取消容器在本机空间中的登记，保留磁盘内容以供后续重新登记。
-    /// 入参：self: &AppStore；div: &str 为容器身份，会先取得其共享生命周期锁。
-    /// 返回值：删除登记或原本无登记且没有移动意图时 Ok(())。
-    /// 异常：记录存在 movement 字段而无法删除时返回 InvalidFormat，锁/SQL 失败传播 VeilError。
-    /// 注意事项：DELETE 条件直接排除有移动意图记录，之后另查失败原因；不删除链接缓存、身份缓存、密文或容器目录。
-    /// 检查使用 JSON 字段存在性，即显式 null 字段也与完全缺少字段不同。
-    pub fn unregister(&self, div: &str) -> Result<()> {
-        // 共享生命周期锁：取消登记期间容器不能被并发删除。
-        let _container_lock = self.acquire_container_shared_lock(div)?;
-        // 删除登记，但存在「移动意图」（div_state 里有 movement）时除外。
-        let changed = self.conn.execute(
-            "DELETE FROM space_div WHERE div_id=?1 AND NOT EXISTS (SELECT 1 FROM local_record WHERE record_type='div_state' AND record_key=?1 AND json_type(value_json,'$.movement') IS NOT NULL)",
-            [div],
-        )?;
-        if changed == 0 {
-            // 没删成：可能是没有登记记录，也可能是正在移动。
-            let moving: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM local_record WHERE record_type='div_state' AND record_key=?1 AND json_type(value_json,'$.movement') IS NOT NULL)",
-                [div],
-                |row| row.get(0),
-            )?;
-            if moving {
-                return Err(invalid("容器正在移动，不能取消登记"));
-            }
-        }
-        Ok(())
-    }
     /// 功能：保存解锁核对后的容器创建时间及可用状态，供未解锁列表和新链接使用。
     /// 入参：self: &AppStore；identity: &str 为 div_state 记录键；created_at: &str 须为可解析的 RFC 3339 时间。
     /// 返回值：成功插入或更新一行返回 Ok(())，正文为 created_at 与 availability=available。
@@ -892,26 +825,9 @@ impl AppStore {
         }
         Ok(())
     }
-    /// 功能：读取并校验一项用户偏好，对尚未设置的已知键提供默认值。
-    /// 入参：self: &AppStore；key: &str 只接受 hint_level、layout、view_mode、免密秒数、导入间隔/数量与默认打开应用映射。
-    /// 返回值：Ok(Value)，为保存值或该键缺省值；缺省值只返回，不写回 user_setting。
-    /// 异常：未知键、保存值语法/类型/范围不符返回校验错误，数据库访问失败传播 VeilError。
-    /// 注意事项：无记录与坏数据不同，坏数据不会静默回退；每次查询当前库，不缓存为进程全局偏好。
-    pub fn user_setting(&self, key: &str) -> Result<serde_json::Value> {
-        // 服务统一定义的默认值表：未知键直接报错，不做猜测。
-        let default: serde_json::Value = match key {
-            "hint_level" => "full".into(),
-            "layout" => "grid".into(),
-            "view_mode" => "type".into(),
-            UNLOCK_CACHE_SETTING => serde_json::json!(DEFAULT_UNLOCK_CACHE_SECONDS),
-            IMPORT_COMMIT_INTERVAL_SETTING => {
-                serde_json::json!(DEFAULT_IMPORT_COMMIT_INTERVAL_SECONDS)
-            }
-            IMPORT_COMMIT_COUNT_SETTING => serde_json::json!(DEFAULT_IMPORT_COMMIT_COUNT),
-            EXTERNAL_OPEN_DEFAULTS_SETTING => serde_json::json!({}),
-            _ => return Err(invalid("未知用户设置")),
-        };
-        // 读库：没有记录就用默认值，不把默认值写回表。
+
+    /// 只读取偏好原值，默认值和合法性由设置功能决定。缺失记录不写回数据库。
+    pub(crate) fn read_preference(&self, key: &str) -> Result<Option<serde_json::Value>> {
         let value: Option<String> = self
             .conn
             .query_row(
@@ -920,49 +836,11 @@ impl AppStore {
                 |r| r.get(0),
             )
             .optional()?;
-        let value = value.map(|s| parse(&s)).transpose()?.unwrap_or(default);
-        // 库里读出的值也必须通过校验：非法 JSON/越界值不能当默认值糊弄。
-        validate_setting(key, &value)?;
-        Ok(value)
+
+        value.map(|s| parse(&s)).transpose()
     }
-    /// 功能：为解锁会话确定内存中免密凭据的保留秒数。
-    /// 入参：self: &AppStore，读取 unlock_cache_seconds 用户设置。
-    /// 返回值：Ok(u64)，范围 0～86400，默认 3600，0 表示关闭免密保留。
-    /// 异常：数据库、JSON 或值类型/范围校验失败传播 VeilError。
-    /// 注意事项：只提供策略数值，不保存密码、不设置实际定时器，也不证明其他会话已应用该值。
-    pub fn unlock_cache_seconds(&self) -> Result<u64> {
-        let value = self.user_setting(UNLOCK_CACHE_SETTING)?;
-        value.as_u64().ok_or_else(|| invalid("免密时长无效"))
-    }
-    /// 功能：提供导入监听攒批的时间阈值，供批量提交策略使用。
-    /// 入参：self: &AppStore，读取 import_commit_interval_seconds。
-    /// 返回值：Ok(u64)，1～60 秒，默认 1。
-    /// 异常：存储读取或值校验失败传播 VeilError。
-    /// 注意事项：是消息进入批次后的调度阈值，不是严格事务完成时限，也不会修改已启动监听器的策略。
-    pub fn import_commit_interval_seconds(&self) -> Result<u64> {
-        self.user_setting(IMPORT_COMMIT_INTERVAL_SETTING)?
-            .as_u64()
-            .ok_or_else(|| invalid("导入提交间隔无效"))
-    }
-    /// 功能：提供导入批量提交的累计文件条目阈值，减少逐条写事务。
-    /// 入参：self: &AppStore，读取 import_commit_count。
-    /// 返回值：Ok(usize)，1～100，默认 8。
-    /// 异常：数据库、JSON、范围或转为 usize 失败传播 VeilError。
-    /// 注意事项：数量由队列消息的业务权重表达，不必等于通道消息数；本方法不启动队列或立即提交。
-    pub fn import_commit_count(&self) -> Result<usize> {
-        self.user_setting(IMPORT_COMMIT_COUNT_SETTING)?
-            .as_u64()
-            .and_then(|value| usize::try_from(value).ok())
-            .ok_or_else(|| invalid("导入提交数量无效"))
-    }
-    /// 功能：校验用户偏好后保存或覆盖相同设置键的值和更新时间。
-    /// 入参：self: &AppStore；key: &str 为已知键；value: &serde_json::Value 为该键允许的枚举、整数或应用映射。
-    /// 返回值：校验、JSON 序列化及单条 upsert 成功后 Ok(())。
-    /// 异常：未知键、值不合法、序列化或 SQL 失败传播 VeilError。
-    /// 注意事项：写入不自动通知或重建已加载的界面/监听策略；调用方应显式重读，不能把保存成功当作所有任务已切换。
-    pub fn set_user_setting(&self, key: &str, value: &serde_json::Value) -> Result<()> {
-        // 保存前共用读取侧同一校验，避免把未知键、非法枚举或越界整数写成下一次无法解释的偏好。
-        validate_setting(key, value)?;
+    /// 将已经通过设置校验的值在单条语句中插入或替换，保留 JSON 原始类型。
+    pub(crate) fn write_preference(&self, key: &str, value: &serde_json::Value) -> Result<()> {
         self.conn.execute("INSERT INTO user_setting VALUES (?1,?2,?3) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",params![key,json(value)?,now()])?;
         Ok(())
     }
@@ -981,28 +859,6 @@ impl AppStore {
             )
             .optional()?;
         value.map(|s| parse(&s)).transpose()
-    }
-    /// 功能：向设置页提供允许公开的系统配置，避免暴露任意内部键。
-    /// 入参：self: &AppStore；key: &str 仅接受 device_id 或 default_space_id。
-    /// 返回值：Ok(Value)，已保存 JSON 原值，缺失为 JSON null。
-    /// 异常：其他键返回 InvalidFormat；查询或 JSON 解析失败传播 VeilError。
-    /// 注意事项：不初始化缺失默认引用，也不重新验证设备 UUID 或空间存在性；业务核验由对应专用入口完成。
-    pub fn system_setting_view(&self, key: &str) -> Result<serde_json::Value> {
-        // 白名单：目前只对外暴露设备身份与默认空间。
-        if !matches!(key, "device_id" | "default_space_id") {
-            return Err(invalid("未知系统设置"));
-        }
-        let value: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT value_json FROM system_setting WHERE key=?1",
-                [key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        value.map(|s| parse(&s)).transpose().map(|value| {
-            value.unwrap_or(serde_json::Value::Null)
-        })
     }
     /// 功能：读取一条本机缓存或状态记录，供恢复、展示和一次性行为判断。
     /// 入参：self: &AppStore；kind/key: &str 组成 local_record 的类型与记录键；T 指定调用方期望模型。
@@ -1074,104 +930,6 @@ impl AppStore {
         Ok(true)
     }
 }
-/// 功能：集中限定本机可保存的偏好键及对应类型/范围，防止读写两侧解释不一致。
-/// 入参：key: &str 为设置名；value: &Value 为候选 JSON 值。
-/// 返回值：合法时 Ok(())；枚举键须取精确小写值，免密为 0～86400 整数，提交间隔 1～60，数量 1～100。
-/// 异常：未知键、类型/范围不符或打开应用映射超过 200 项、扩展名/应用标识不合法时返回 InvalidFormat。
-/// 注意事项：只验证内存候选，不写库；external_open_defaults 每项是“小写无点扩展名→bundle ID 字符串”，不验证应用真的安装。
-fn validate_setting(key: &str, value: &serde_json::Value) -> Result<()> {
-    // 导入合并数量：必须是 1..=100 的整数。
-    if key == IMPORT_COMMIT_COUNT_SETTING {
-        if !value
-            .as_u64()
-            .is_some_and(|count| (1..=MAX_IMPORT_COMMIT_COUNT).contains(&count))
-        {
-            return Err(invalid("导入提交数量必须是 1 至 100 的整数"));
-        }
-        return Ok(());
-    }
-    // 导入合并间隔：必须是 1..=60 的整数秒。
-    if key == IMPORT_COMMIT_INTERVAL_SETTING {
-        if !value
-            .as_u64()
-            .is_some_and(|seconds| (1..=MAX_IMPORT_COMMIT_INTERVAL_SECONDS).contains(&seconds))
-        {
-            return Err(invalid("导入提交间隔必须是 1 至 60 的整数秒"));
-        }
-        return Ok(());
-    }
-    // 免密时长：0..=86400 秒（0 表示关闭）。
-    if key == UNLOCK_CACHE_SETTING {
-        if !value
-            .as_u64()
-            .is_some_and(|seconds| seconds <= MAX_UNLOCK_CACHE_SECONDS)
-        {
-            return Err(invalid("免密时长必须是 0 至 24 小时的整数秒"));
-        }
-        return Ok(());
-    }
-    // 打开方式登记：对象格式、条数上限，且每个扩展名/应用标识都要合法。
-    if key == EXTERNAL_OPEN_DEFAULTS_SETTING {
-        let entries = value
-            .as_object()
-            .ok_or_else(|| invalid("打开方式必须按扩展名登记"))?;
-        if entries.len() > MAX_EXTERNAL_OPEN_DEFAULTS {
-            return Err(invalid("打开方式条目过多"));
-        }
-        // 每项是一种扩展名及其默认应用标识；逐项验证键和值，防止合法对象外壳包住不可解释的条目。
-        for (extension, bundle_id) in entries {
-            if !valid_extension(extension) {
-                return Err(invalid(
-                    "扩展名只能包含小写字母和数字，长度 1 至 16，不含点号",
-                ));
-            }
-            let bundle_id = bundle_id
-                .as_str()
-                .ok_or_else(|| invalid("应用标识必须是字符串"))?;
-            if !valid_bundle_id(bundle_id) {
-                return Err(invalid("应用标识格式无效"));
-            }
-        }
-        return Ok(());
-    }
-    // 枚举型设置：白名单取值。
-    let allowed: &[&str] = match key {
-        "hint_level" => &["full", "brief", "off"],
-        "layout" => &["grid", "list"],
-        "view_mode" => &["type", "path"],
-        _ => return Err(invalid("未知用户设置")),
-    };
-    if !value.as_str().is_some_and(|s| allowed.contains(&s)) {
-        return Err(invalid("用户设置值无效"));
-    }
-    Ok(())
-}
-
-/// 功能：确认默认打开方式映射的键采用统一无点小写扩展名格式。
-/// 入参：extension: &str 为待登记扩展名。
-/// 返回值：1～16 字节且全为 ASCII 小写字母/数字时 true，其他 false。
-/// 异常：只检查字符串，不返回错误。
-/// 注意事项：不会转小写或去掉点，不确认此扩展名是否对应已支持媒体格式。
-fn valid_extension(extension: &str) -> bool {
-    (1..=MAX_EXTENSION_LENGTH).contains(&extension.len())
-        && extension
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-}
-
-/// 功能：限定默认打开应用标识的文本形状，拒绝非预期字符和过长值。
-/// 入参：bundle_id: &str，为候选应用标识。
-/// 返回值：1～255 字节、至少含一个点，且所有字节为 ASCII 字母数字/点/连字符/下划线时 true。
-/// 异常：不访问系统或文件，不返回错误。
-/// 注意事项：不是平台 bundle 标识完整语法验证，连续点、首尾点也未在此额外排除；不确认应用是否存在。
-fn valid_bundle_id(bundle_id: &str) -> bool {
-    (1..=MAX_BUNDLE_ID_LENGTH).contains(&bundle_id.len())
-        && bundle_id.contains('.')
-        && bundle_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-}
-
 /// div_state 记录的结构：容器身份缓存＋最近观察的可用状态＋可选移动意图。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1294,168 +1052,6 @@ fn validate_record<T: Serialize>(kind: &str, key: &str, value: &T) -> Result<()>
 mod tests {
     use super::*;
 
-    /// 功能：验证系统设置视图只放行白名单键（device_id/default_space_id），未知键报错。
-    /// 入参：无；测试自行构造空间、设置或路径样本。
-    /// 返回值：无；所有断言通过即场景验证成功。
-    /// 异常：准备数据或调用失败、断言不符时 panic，使测试失败。
-    /// 注意事项：用于验证本场景边界，不代表其他设置或路径形状也被接受。
-    #[test]
-    fn system_setting_view_only_exposes_whitelisted_keys() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut store = AppStore::open(directory.path()).unwrap();
-        let default_space = store.default_space().unwrap();
-        let device = store.system_setting_view("device_id").unwrap();
-        assert!(veil_core::metadata::is_uuid_v4(device.as_str().unwrap()));
-        assert_eq!(
-            store.system_setting_view("default_space_id").unwrap().as_str(),
-            Some(default_space.id.as_str())
-        );
-        assert!(store.system_setting_view("unknown_key").is_err());
-    }
-
-    /// 功能：验证导入合并间隔：默认 1 秒；写入 5 持久化；0 与 61 被拒绝。
-    /// 入参：无；测试自行构造空间、设置或路径样本。
-    /// 返回值：无；所有断言通过即场景验证成功。
-    /// 异常：准备数据或调用失败、断言不符时 panic，使测试失败。
-    /// 注意事项：用于验证本场景边界，不代表其他设置或路径形状也被接受。
-    #[test]
-    fn import_commit_interval_is_persistent_and_validated() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = AppStore::open(directory.path()).unwrap();
-        assert_eq!(store.import_commit_interval_seconds().unwrap(), 1);
-        store
-            .set_user_setting(IMPORT_COMMIT_INTERVAL_SETTING, &serde_json::json!(5))
-            .unwrap();
-        assert!(
-            store
-                .set_user_setting(IMPORT_COMMIT_INTERVAL_SETTING, &serde_json::json!(0))
-                .is_err()
-        );
-        assert!(
-            store
-                .set_user_setting(IMPORT_COMMIT_INTERVAL_SETTING, &serde_json::json!(61))
-                .is_err()
-        );
-        drop(store);
-        assert_eq!(
-            AppStore::open(directory.path())
-                .unwrap()
-                .import_commit_interval_seconds()
-                .unwrap(),
-            5
-        );
-    }
-
-    /// 功能：验证导入合并数量：默认 8；边界 1/100 可写；0 与 101 被拒绝。
-    /// 入参：无；测试自行构造空间、设置或路径样本。
-    /// 返回值：无；所有断言通过即场景验证成功。
-    /// 异常：准备数据或调用失败、断言不符时 panic，使测试失败。
-    /// 注意事项：用于验证本场景边界，不代表其他设置或路径形状也被接受。
-    #[test]
-    fn import_commit_count_is_persistent_and_validated() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = AppStore::open(directory.path()).unwrap();
-        assert_eq!(store.import_commit_count().unwrap(), 8);
-        for boundary in [1, 100] {
-            store
-                .set_user_setting(IMPORT_COMMIT_COUNT_SETTING, &serde_json::json!(boundary))
-                .unwrap();
-            assert_eq!(store.import_commit_count().unwrap(), boundary as usize);
-        }
-        store
-            .set_user_setting(IMPORT_COMMIT_COUNT_SETTING, &serde_json::json!(37))
-            .unwrap();
-        for invalid in [0, 101] {
-            assert!(
-                store
-                    .set_user_setting(IMPORT_COMMIT_COUNT_SETTING, &serde_json::json!(invalid))
-                    .is_err()
-            );
-        }
-        drop(store);
-        assert_eq!(
-            AppStore::open(directory.path())
-                .unwrap()
-                .import_commit_count()
-                .unwrap(),
-            37
-        );
-    }
-
-    /// 功能：验证打开方式登记：未设置默认空对象；合法条目写入后持久化。
-    /// 入参：无；测试自行构造空间、设置或路径样本。
-    /// 返回值：无；所有断言通过即场景验证成功。
-    /// 异常：准备数据或调用失败、断言不符时 panic，使测试失败。
-    /// 注意事项：用于验证本场景边界，不代表其他设置或路径形状也被接受。
-    #[test]
-    fn external_open_defaults_are_persistent_and_default_to_empty() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = AppStore::open(directory.path()).unwrap();
-        assert_eq!(
-            store.user_setting(EXTERNAL_OPEN_DEFAULTS_SETTING).unwrap(),
-            serde_json::json!({})
-        );
-        let valid = serde_json::json!({
-            "mp4": "com.apple.QuickTimePlayerX",
-            "pdf": "com.apple.Preview",
-            "7z": "com.7z.7z",
-        });
-        store
-            .set_user_setting(EXTERNAL_OPEN_DEFAULTS_SETTING, &valid)
-            .unwrap();
-        assert_eq!(
-            store.user_setting(EXTERNAL_OPEN_DEFAULTS_SETTING).unwrap(),
-            valid
-        );
-        drop(store);
-        assert_eq!(
-            AppStore::open(directory.path())
-                .unwrap()
-                .user_setting(EXTERNAL_OPEN_DEFAULTS_SETTING)
-                .unwrap(),
-            valid
-        );
-    }
-
-    /// 功能：验证打开方式登记：拒绝各种非法条目与超量条目。
-    /// 入参：无；测试自行构造空间、设置或路径样本。
-    /// 返回值：无；所有断言通过即场景验证成功。
-    /// 异常：准备数据或调用失败、断言不符时 panic，使测试失败。
-    /// 注意事项：用于验证本场景边界，不代表其他设置或路径形状也被接受。
-    #[test]
-    fn external_open_defaults_reject_invalid_entries() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = AppStore::open(directory.path()).unwrap();
-        for invalid in [
-            serde_json::json!("com.apple.Preview"),
-            serde_json::json!(["mp4"]),
-            serde_json::json!({"MP4": "com.apple.QuickTimePlayerX"}),
-            serde_json::json!({".mp4": "com.apple.QuickTimePlayerX"}),
-            serde_json::json!({"mp4": ""}),
-            serde_json::json!({"mp4": "QuickTime Player"}),
-            serde_json::json!({"mp4": 7}),
-            serde_json::json!({"abcdefghijklmnopq": "com.apple.Preview"}),
-        ] {
-            assert!(
-                store
-                    .set_user_setting(EXTERNAL_OPEN_DEFAULTS_SETTING, &invalid)
-                    .is_err(),
-                "应拒绝无效登记：{invalid}"
-            );
-        }
-        let too_many: serde_json::Map<String, serde_json::Value> = (0..=MAX_EXTERNAL_OPEN_DEFAULTS)
-            .map(|index| (format!("e{index}"), serde_json::json!("com.apple.Preview")))
-            .collect();
-        assert!(
-            store
-                .set_user_setting(
-                    EXTERNAL_OPEN_DEFAULTS_SETTING,
-                    &serde_json::Value::Object(too_many)
-                )
-                .is_err()
-        );
-    }
-
     /// 功能：验证iOS 空间路径重绑：只接受本应用默认空间形状的迁移。
     /// 入参：无；测试自行构造空间、设置或路径样本。
     /// 返回值：无；所有断言通过即场景验证成功。
@@ -1490,67 +1086,5 @@ mod tests {
             ios_relocated_space_path(&root.join("spaces").join(id), root, id),
             None
         );
-    }
-
-    /// 功能：验证免密时长：默认 3600 且不写回表；0/900 可写；负数、越界、小数、字符串被拒绝。
-    /// 入参：无；测试自行构造空间、设置或路径样本。
-    /// 返回值：无；所有断言通过即场景验证成功。
-    /// 异常：准备数据或调用失败、断言不符时 panic，使测试失败。
-    /// 注意事项：用于验证本场景边界，不代表其他设置或路径形状也被接受。
-    #[test]
-    fn unlock_cache_setting_defaults_and_validates() {
-        let root = tempfile::TempDir::new().unwrap();
-        let store = AppStore::open(root.path()).unwrap();
-        assert_eq!(
-            store.unlock_cache_seconds().unwrap(),
-            DEFAULT_UNLOCK_CACHE_SECONDS
-        );
-
-        // 未设置时使用默认值，不把默认值写回设置表。
-        store
-            .conn
-            .execute(
-                "DELETE FROM user_setting WHERE key=?1",
-                [UNLOCK_CACHE_SETTING],
-            )
-            .unwrap();
-        drop(store);
-        let store = AppStore::open(root.path()).unwrap();
-        assert_eq!(store.unlock_cache_seconds().unwrap(), 3600);
-        let stored: Option<String> = store
-            .conn
-            .query_row(
-                "SELECT value_json FROM user_setting WHERE key=?1",
-                [UNLOCK_CACHE_SETTING],
-                |r| r.get(0),
-            )
-            .optional()
-            .unwrap();
-        assert_eq!(stored, None);
-
-        assert!(
-            store
-                .set_user_setting(UNLOCK_CACHE_SETTING, &serde_json::json!(0))
-                .is_ok()
-        );
-        assert_eq!(store.unlock_cache_seconds().unwrap(), 0);
-        assert!(
-            store
-                .set_user_setting(UNLOCK_CACHE_SETTING, &serde_json::json!(900))
-                .is_ok()
-        );
-        assert_eq!(store.unlock_cache_seconds().unwrap(), 900);
-        for invalid_value in [
-            serde_json::json!(-1),
-            serde_json::json!(MAX_UNLOCK_CACHE_SECONDS + 1),
-            serde_json::json!(1.5),
-            serde_json::json!("3600"),
-        ] {
-            assert!(
-                store
-                    .set_user_setting(UNLOCK_CACHE_SETTING, &invalid_value)
-                    .is_err()
-            );
-        }
     }
 }

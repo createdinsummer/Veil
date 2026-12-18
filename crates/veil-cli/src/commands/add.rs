@@ -8,7 +8,7 @@
 use crate::error::Result;
 use colored::Colorize;
 use std::io::{self, IsTerminal, Write};
-use veil_protocol::command::{ConflictView as ImportConflict, ContainerTask};
+use veil_protocol::command::ConflictView as ImportConflict;
 
 /// 错误策略在本地终止整批，只有跳过与覆盖可发给服务。
 pub(super) enum ImportDecision {
@@ -121,14 +121,7 @@ pub fn run(
     let password = super::prompt_password(crate::i18n::t("prompt.veil_password"), password)?;
     use secrecy::ExposeSecret;
     // 流式导入：每个同名冲突都按当前策略决定覆盖/跳过/取消或询问用户。
-    let result = container.transfer(
-        password.expose_secret(),
-        ContainerTask::Import {
-            source: source.into(),
-            destination: dest.map(Into::into),
-        },
-        &mut conflict_policy,
-    )?;
+    let result = container.import(password.expose_secret(), source, dest, &mut conflict_policy)?;
     if result.total_files == 0 {
         crate::outln!("{}", crate::i18n::t("add.empty_dir").yellow());
         return Ok(());

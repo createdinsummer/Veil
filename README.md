@@ -9,6 +9,7 @@ Veil 是一个 Work 模型的加密文件工具。CLI 通过 `.veil-link` 定位
 | [CLI 使用说明](crates/veil-cli/README.md) | 命令使用者、运维和脚本维护者 | 参数、工作流、配置、链接、打包解包和 CLI 限制 |
 | [核心库说明](crates/veil-core/README.md) | 库维护者、格式维护者 | 存储模型、模块职责、磁盘格式、密钥流程、恢复和并发语义 |
 | [本机通信协议 v1](docs/local-protocol.md) | 客户端和服务端开发者 | CLI、macOS 与 iOS 共用的 HTTP + JSON 接口、进度订阅、文件路径和会话生命周期 |
+| [后端重构原则](docs/service-refactor.md) · [实施附录](docs/service-refactor-appendix.md) | 后端与客户端维护者 | Core 按能力组织，Service 按 8 类业务划分为 50 个功能文件，附 54 条独立路由及兼容入口索引 |
 | [SQLite 存储改造设计](docs/sqlite-storage-design.md) | 后续开发者 | 目标表结构、SQLCipher、文件级并发、双密钥轮值及开发验收清单；已接入新存储及恢复测试 |
 | [密码强度测试工具](crates/veil-brute-force/README.md) | 授权测试者、安全评审者 | 支持范围、攻击模式、线程模型、历史记录和安全边界 |
 | [录屏转长截图](crates/veil-scrollshot/README.md) | 独立工具使用者、库集成开发者 | 垂直滚动录屏拼接、固定栏识别和回滚去重 |
@@ -22,7 +23,9 @@ Veil 面向需要长期保管、迁移和备份本地文件的用户。它不依
 | 组件 | 职责 |
 | --- | --- |
 | `veil-core` | 加密、数据库连接、版本比较、执行身份和打包格式等底层能力 |
-| `veil-service` | 容器操作、工作区、链接及锁和版本控制的业务编排 |
+| `veil-service` | 按功能组织业务流程，例见[文件导入](crates/veil-service/src/file/import.rs)、[删除空间](crates/veil-service/src/space/delete.rs)和[移除登记](crates/veil-service/src/space/delete_record.rs) |
+| `veil-protocol` | 独立路由的路径和请求类型、展示数据、错误与进度事件 |
+| `veil-http` | 进程内回环服务、鉴权、请求准入、按功能路由和进度订阅 |
 | `veil-cli` | 用户命令、密码输入、链接恢复、Veil 打包和解包 |
 | `veil-brute-force` | 对自行创建并通过 `veil pack` 生成的 `.veil` 文件进行密码强度测试 |
 | `veil-macos` | SwiftUI macOS 客户端，与 iOS 共用本机协议客户端 |

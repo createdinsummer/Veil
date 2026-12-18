@@ -6,7 +6,8 @@
 
 use crate::error::Result;
 use colored::Colorize;
-use veil_protocol::command::{Command, PackResult, PlanView};
+use veil_protocol::command::{PackResult, PlanView};
+use veil_protocol::params::*;
 
 /// 准备备份计划、取得密码并生成不覆盖的加密容器包，展示统计和说明。
 /// 入参：veil_name（&str）为容器选择器；output_path（`Option<&str>`）为输出，None取容器名加.vault.veil；password（`Option<String>`）为显式密码，None尝试环境/TTY。
@@ -16,10 +17,13 @@ use veil_protocol::command::{Command, PackResult, PlanView};
 pub fn run(veil_name: &str, output_path: Option<&str>, password: Option<String>) -> Result<()> {
     // 两步式：先准备打包计划（解析容器、校验输出路径是否已存在）。
     let client = super::Client::new()?;
-    let plan: PlanView = client.command(Command::PreparePack {
-        selector: veil_name.into(),
-        output: output_path.map(Into::into),
-    })?;
+    let plan: PlanView = client.command(
+        PACKAGE_PACK_PREPARE,
+        PreparePack {
+            selector: veil_name.into(),
+            output: output_path.map(Into::into),
+        },
+    )?;
     // 从链接或容器名触发时可能恢复过链接，提示用户缓存正文已写回。
     if let Some(path) = plan.recovered_link.as_deref() {
         crate::hints::show_link_recovery_hint(path);
@@ -33,10 +37,13 @@ pub fn run(veil_name: &str, output_path: Option<&str>, password: Option<String>)
     let password = password_str.expose_secret();
 
     // 提交打包：服务层输出加密数据库快照与所引用密文组成的 .veil 文件。
-    let result: PackResult = client.command(Command::Commit {
-        id: plan.id,
-        password: Some(password.into()),
-    })?;
+    let result: PackResult = client.command(
+        PACKAGE_PACK_COMMIT,
+        Credentials {
+            id: plan.id,
+            password: password.into(),
+        },
+    )?;
     // 统计信息：输出路径、文件数量与包文件实际字节数。
     let output = result.output.to_string_lossy();
     let file_count = result.file_count;

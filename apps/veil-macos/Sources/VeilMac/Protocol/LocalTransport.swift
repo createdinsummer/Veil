@@ -10,14 +10,55 @@ typealias ClientProgress = TransferProgress
 typealias ClientProgress = ImportTransferProgress
 #endif
 
-/// 描述两个平台客户端的服务调用，不承载业务规则。
-/// 编码后的 JSON 与 veil-protocol 的 Request 枚举一一对应（operation 决定具体操作）。
+/// 只用固定路径拼接本机 URL。参数和凭证永远不会进入 URL。
+enum ServiceRoute: String, Sendable {
+    case spaceList = "space/list"
+    case containerRecent = "container/recent"
+    case spaceCreate = "space/create"
+    case spaceSetDefault = "space/set_default"
+    case spaceDelete = "space/delete"
+    case spaceDeleteRecord = "space/delete_record"
+    case containerDelete = "container/delete"
+    case containerCreate = "container/create"
+    case containerOpen = "container/open"
+    case containerRefresh = "container/refresh"
+    case containerLock = "container/lock"
+    case fileCreateDirectory = "file/create_directory"
+    case fileDelete = "file/delete"
+    case fileImport = "file/import"
+    case fileImportStream = "file/import/stream"
+    case fileExport = "file/export"
+    case fileExportStream = "file/export/stream"
+    case filePreview = "file/preview"
+    case filePreviewExport = "file/preview/export"
+    case packageUnpack = "package/unpack"
+    case packagePack = "package/pack"
+    case transferProgress = "transfer/progress"
+    case transferCancel = "transfer/cancel"
+    case transferConflicts = "transfer/conflicts"
+    case transferResolveConflicts = "transfer/resolve_conflicts"
+    case settingsGet = "settings/get"
+    case settingsSet = "settings/set"
+    case settingsSystem = "settings/system"
+    case diagnosticsExportLogs = "diagnostics/export_logs"
+}
+
+enum ConflictDirection: String, Encodable, Sendable {
+    case importing = "import"
+    case exporting = "export"
+}
+
+/// 请求路径由两个平台共用，编码时只发送当前功能的参数，无参时发送空对象。
 struct NativeRequest: Encodable, Sendable {
-    /// 操作名（snake_case）：list_spaces、open_container、stream_import_files 等。
-    var operation: String
+    private enum CodingKeys: String, CodingKey {
+        case direction, id, resolutions, space, name, password, path, names, sources, directory, destination, key, value
+    }
+
+    var route: ServiceRoute
+    var direction: ConflictDirection? = nil
     /// 通用实体 id：容器/空间/冲突批次等，按具体操作取用。
     var id: String? = nil
-    /// 冲突裁决结果列表：仅 resolve_import_conflicts / resolve_export_conflicts 使用。
+    /// 冲突裁决结果列表：提交时必须携带方向和批次 id。
     var resolutions: [ImportResolution]? = nil
     /// 空间 id：创建容器、导入加密备份等操作的作用域。
     var space: String? = nil
@@ -35,18 +76,15 @@ struct NativeRequest: Encodable, Sendable {
     var directory: String? = nil
     /// 导出目标位置：单文件导出/整容器打包时使用。
     var destination: String? = nil
-    /// 设置项键名：get/set_preference、get_system_setting 使用。
+    /// 设置项键名：settings/get、settings/set、settings/system 使用。
     var key: String? = nil
-    /// 设置项值：仅 set_preference 使用。
+    /// 设置项值：仅 settings/set 使用。
     var value: PreferenceValue? = nil
-    /// 秒数：set_unlock_cache、set_import_commit_interval 使用。
-    var seconds: Int? = nil
-    /// 条数：set_import_commit_count 使用。
-    var count: Int? = nil
 }
 
-/// 用户偏好请求值：字符串或对象；经JSON编码和服务规则校验后才可写应用库。
+/// 用户偏好请求值：整数、字符串或对象；经JSON编码和服务规则校验后才可写应用库。
 enum PreferenceValue: Encodable, Sendable, Equatable {
+    case integer(Int)
     case string(String)
     case map([String: String])
 
@@ -56,9 +94,10 @@ enum PreferenceValue: Encodable, Sendable, Equatable {
     /// 异常：底层单值容器编码失败向外抛出。
     /// 注意事项：只编码，不直接保存；服务按偏好键再校验类型/范围。map每项为一个偏好子键及文本值。
     func encode(to encoder: Encoder) throws {
-        // 用单值容器把两种情况都编码成 JSON 原始值（字符串或对象）。
+        // 用单值容器把各类型都编码成 JSON 原始值（字符串或对象）。
         var container = encoder.singleValueContainer()
         switch self {
+        case .integer(let value): try container.encode(value)
         case .string(let value): try container.encode(value)
         case .map(let value): try container.encode(value)
         }
@@ -165,10 +204,11 @@ private final class LocalServer: @unchecked Sendable {
     }
 
     /// 构造仅向已绑定回环端点发出的请求。
-    /// 入参：events 为 true 表示订阅；返回值：带 Bearer 头的请求；异常：地址无效时拒绝调用。
+    /// 入参：route 为空表示订阅；返回值：带 Bearer 头的请求；异常：地址无效时拒绝调用。
     /// 注意事项：口令和令牌不放入 URL，所有命令均走 POST。
-    private func request(events: Bool) throws -> URLRequest {
-        let path = events ? "ws://\(endpoint.address)/v1/events" : "http://\(endpoint.address)/v1/call"
+    private func request(route: ServiceRoute?) throws -> URLRequest {
+        let path = route.map { "http://\(endpoint.address)/v1/\($0.rawValue)" }
+            ?? "ws://\(endpoint.address)/v1/events"
         guard let url = URL(string: path) else { throw ClientError.invalidResponse }
         var request = URLRequest(url: url)
         request.setValue("Bearer " + endpoint.token, forHTTPHeaderField: "Authorization")
@@ -183,7 +223,7 @@ private final class LocalServer: @unchecked Sendable {
         defer { withExtendedLifetime(self) {} }
         var input = try JSONEncoder().encode(command)
         defer { input.resetBytes(in: 0..<input.count) }
-        var call = try request(events: false)
+        var call = try request(route: command.route)
         call.httpMethod = "POST"
         call.setValue("application/json", forHTTPHeaderField: "Content-Type")
         call.httpBody = input
@@ -200,7 +240,7 @@ private final class LocalServer: @unchecked Sendable {
     func subscribe(_ continuation: AsyncStream<ClientProgress>.Continuation) async {
         defer { continuation.finish() }
         do {
-            let socket = session.webSocketTask(with: try request(events: true))
+            let socket = session.webSocketTask(with: try request(route: nil))
             socket.resume()
             defer { socket.cancel(with: .normalClosure, reason: nil) }
             try await withTaskCancellationHandler {
@@ -212,7 +252,7 @@ private final class LocalServer: @unchecked Sendable {
             } onCancel: { socket.cancel(with: .goingAway, reason: nil) }
         } catch {
             while !Task.isCancelled {
-                if let reply = try? await call(NativeRequest(operation: "transfer_progress"), as: ClientProgress.self) {
+                if let reply = try? await call(NativeRequest(route: .transferProgress), as: ClientProgress.self) {
                     continuation.yield(reply.data)
                 }
                 try? await Task.sleep(for: .milliseconds(250))
@@ -248,12 +288,12 @@ actor ServiceClient {
 
     /// 读取单份进度快照，查询失败返回 nil；空闲时仍有快照。
     func transferProgress() async -> ClientProgress? {
-        try? await json(NativeRequest(operation: "transfer_progress"))
+        try? await json(NativeRequest(route: .transferProgress))
     }
 
     /// 请求协作取消，只有首次受理返回 true，不撤销已提交的文件。
     func cancelTransfer() async -> Bool {
-        (try? await json(NativeRequest(operation: "cancel_transfer"))) ?? false
+        (try? await json(NativeRequest(route: .transferCancel))) ?? false
     }
 
     /// 返回可随界面任务取消的订阅，每个订阅独占一个 WebSocket。
@@ -270,7 +310,7 @@ actor ServiceClient {
     /// 入参：name 为内部路径，destination 为本机路径；preview 临时预览不占用传输槽。返回值：true 提示未取得稳定读取保证。
     /// 异常：解密、目标冲突或传输失败上抛，调用方负责临时副本清理。
     func exportWithStatus(name: String, destination: String, preview: Bool = false) async throws -> Bool {
-        try await perform(NativeRequest(operation: preview ? "export_preview" : "export_file", name: name, destination: destination), as: Empty.self).unstable
+        try await perform(NativeRequest(route: preview ? .filePreviewExport : .fileExport, name: name, destination: destination), as: Empty.self).unstable
     }
 }
 
@@ -289,7 +329,7 @@ extension AppLog {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: attributes)
         defer { AppLog.attempt { try FileManager.default.removeItem(at: directory) } }
         let url = directory.appendingPathComponent("logs.json")
-        try await client.execute(NativeRequest(operation: "export_logs", destination: url.path))
+        try await client.execute(NativeRequest(route: .diagnosticsExportLogs, destination: url.path))
         return try Data(contentsOf: url)
     }
 }

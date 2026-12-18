@@ -28,6 +28,7 @@ use zeroize::Zeroizing;
 /// 注意事项：鉴权中间件同时覆盖未知路径、方法错误与协议升级，不注册跨域放行规则。
 pub(super) fn router(session: Arc<Session>) -> Router {
     Router::new()
+        .merge(crate::routes::router())
         .route(CALL_PATH, post(call))
         .route(EVENTS_PATH, get(events::subscribe))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "NOT_FOUND", "接口不存在") })
@@ -78,13 +79,34 @@ async fn authenticate(
     response
 }
 
-/// 读取一条 UTF-8 JSON 命令，执行前隔离普通业务与进度、决议等控制操作。
-/// 入参：session 为当前实例；request 为已认证的 POST 请求。
-/// 返回值：最终业务结果；长任务等待执行结束，调用方可另开连接发送控制操作。
-/// 异常：正文类型、大小、超时或格式不合规均在业务前拒绝；工作线程 panic 转通用错误。
-/// 注意事项：限制的是 JSON 字节数；分块传输也受限制。只清零本函数持有的正文副本，
-/// 不保证网络栈、反序列化字段或客户端副本清零。断开 HTTP 连接不等于取消任务。
-async fn call(State(session): State<Arc<Session>>, request: HttpRequest) -> Response {
+/// 普通与终端操作共享一个许可；只有终端错误允许带本地化所需的路径参数。
+#[derive(Clone, Copy)]
+pub(crate) enum Mode {
+    Regular,
+    Command,
+    Concurrent,
+}
+pub(crate) type Outcome = Result<Response, ServiceError>;
+
+/// 创建具名处理函数的 POST 路由。先按目标类型解码，再竞争实例内的普通请求许可。
+pub(crate) fn endpoint<A: serde::de::DeserializeOwned + Send + 'static>(
+    mode: Mode,
+    handler: fn(&veil_service::VeilService, A) -> Outcome,
+) -> axum::routing::MethodRouter<Arc<Session>> {
+    post(
+        move |State(session): State<Arc<Session>>, request: HttpRequest| async move {
+            let input = match decode::<A>(request).await {
+                Ok(input) => input,
+                Err(response) => return response,
+            };
+            dispatch(session, mode, move |service| handler(service, input)).await
+        },
+    )
+}
+
+/// 严格限制正文为一个 JSON 对象，禁止 Serde 将数组按字段顺序解释为结构体。
+/// 已认证的兼容入口和独立路由使用相同的超时、大小上限和错误响应，正文副本析构时清零。
+async fn decode<A: serde::de::DeserializeOwned>(request: HttpRequest) -> Result<A, Response> {
     let json = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -98,31 +120,41 @@ async fn call(State(session): State<Arc<Session>>, request: HttpRequest) -> Resp
                 .eq_ignore_ascii_case("application/json")
         });
     if !json {
-        return error(
+        return Err(error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "JSON_REQUIRED",
             "请使用 application/json",
-        );
+        ));
     }
     let body =
         match tokio::time::timeout(Duration::from_secs(10), read_body(request.into_body())).await {
             Ok(Ok(bytes)) => bytes,
-            Ok(Err(response)) => return response,
+            Ok(Err(response)) => return Err(response),
             Err(_) => {
-                return error(
+                return Err(error(
                     StatusCode::REQUEST_TIMEOUT,
                     "REQUEST_TIMEOUT",
                     "读取请求超时",
-                );
+                ));
             }
         };
-    let Ok(command) = serde_json::from_slice::<Request>(&body) else {
-        return error(StatusCode::BAD_REQUEST, "INVALID_REQUEST", "请求格式无效");
+
+    let invalid = || error(StatusCode::BAD_REQUEST, "INVALID_REQUEST", "请求格式无效");
+    if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(invalid());
+    }
+    serde_json::from_slice(&body).map_err(|_| invalid())
+}
+
+/// 兼容原生带标签的调用。新路由无需创建 Request 或匹配操作名。
+async fn call(State(session): State<Arc<Session>>, request: HttpRequest) -> Response {
+    let command = match decode::<Request>(request).await {
+        Ok(command) => command,
+        Err(response) => return response,
     };
-    drop(body);
     // 内存预览是旧原生接口的二进制操作。HTTP 客户端预先选择受保护的临时路径，
     // 调用 preview_to_path 或 export_preview，响应只表示完成状态。
-    let permit = match command {
+    let mode = match command {
         Request::PreviewFile { .. } => {
             return error(
                 StatusCode::BAD_REQUEST,
@@ -141,24 +173,40 @@ async fn call(State(session): State<Arc<Session>>, request: HttpRequest) -> Resp
         | Request::PollImportConflicts {}
         | Request::ResolveImportConflicts { .. }
         | Request::PollExportConflicts {}
-        | Request::ResolveExportConflicts { .. } => None,
+        | Request::ResolveExportConflicts { .. } => Mode::Concurrent,
+
+        Request::Command { .. } => Mode::Command,
+        _ => Mode::Regular,
+    };
+    dispatch(session, mode, move |service| {
+        match protocol::execute(service, command)? {
+            Output::Json(data) => {
+                let unstable = matches!(data, Payload::ExportUnstable);
+                Ok(Json(Reply::Ok { data, unstable }).into_response())
+            }
+            Output::Preview { .. } => Ok(internal_error()),
+        }
+    })
+    .await
+}
+
+/// 许可移交阻塞线程，在实际工作退出后释放。客户端断线不能提前让出写入许可。
+async fn dispatch(
+    session: Arc<Session>,
+    mode: Mode,
+    work: impl FnOnce(&veil_service::VeilService) -> Outcome + Send + 'static,
+) -> Response {
+    let permit = match mode {
+        Mode::Concurrent => None,
         _ => match Arc::clone(&session.operation).try_acquire_owned() {
             Ok(permit) => Some(permit),
             Err(_) => return error(StatusCode::CONFLICT, "BUSY", "当前操作尚未结束"),
         },
     };
     tokio::task::spawn_blocking(move || {
-        // 许可随实际业务释放；即使请求方提前断开，也不能重新占用正在使用的进度槽。
         let _permit = permit;
-        let is_command = matches!(command, Request::Command { .. });
-        match protocol::execute(&session.service, command) {
-            Ok(Output::Json(data)) => {
-                let unstable = matches!(data, Payload::ExportUnstable);
-                Json(Reply::Ok { data, unstable }).into_response()
-            }
-            Ok(Output::Preview { .. }) => internal_error(),
-            Err(cause) => service_error(cause, is_command),
-        }
+        work(&session.service)
+            .unwrap_or_else(|cause| service_error(cause, matches!(mode, Mode::Command)))
     })
     .await
     .unwrap_or_else(|_| internal_error())
@@ -192,7 +240,7 @@ async fn read_body(body: Body) -> Result<Zeroizing<Vec<u8>>, Response> {
 /// 选择业务错误的公开状态与固定错误码。
 /// 入参：cause 为服务层错误，is_command 标记可返回路径参数的命令；返回值：JSON 失败响应；异常：无。
 /// 注意事项：用户输入错误可展示服务定义的静态说明，其他错误避免把路径或底层错误链传出。
-fn service_error(cause: ServiceError, is_command: bool) -> Response {
+pub(crate) fn service_error(cause: ServiceError, is_command: bool) -> Response {
     let (status, message) = match &cause {
         ServiceError::InvalidInput(message) => (StatusCode::BAD_REQUEST, *message),
         ServiceError::NotOpen => (StatusCode::CONFLICT, "请先打开容器"),

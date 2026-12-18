@@ -8,7 +8,8 @@
 use crate::error::Result;
 use colored::Colorize;
 use std::path::PathBuf;
-use veil_protocol::command::{Command, CreateView, CreatedContainer};
+use veil_protocol::command::{CreateView, CreatedContainer};
+use veil_protocol::params::*;
 
 /// 准备新容器计划、取得新密码后提交创建，并展示首次使用说明。
 /// 入参：target（&str）为名称/链接目标；password（`Option<String>`）为显式密码，None用环境/TTY；link_output为可选链接路径；work_name为可选空间选择器；work_root（`Option<PathBuf>`）为显式根目录；dedicated为专属目录标志；portable为便携提示标志。
@@ -26,14 +27,17 @@ pub fn run(
 ) -> Result<()> {
     // 先解析目标、工作区与链接计划，尚未写入容器/链接；配置加载仍可能初始化本机应用数据。
     let client = super::Client::new()?;
-    let plan: CreateView = client.command(Command::PrepareCreate {
-        target: target.into(),
-        link_output: link_output.map(Into::into),
-        work_name: work_name.map(Into::into),
-        work_root,
-        dedicated,
-        portable,
-    })?;
+    let plan: CreateView = client.command(
+        CONTAINER_CREATE_PREPARE,
+        PrepareCreate {
+            target: target.into(),
+            link_output: link_output.map(Into::into),
+            work_name: work_name.map(Into::into),
+            work_root,
+            dedicated,
+            portable,
+        },
+    )?;
 
     crate::outln!("{}", crate::i18n::t("init.creating").cyan());
     // 计划为便携/外部工作区时，提前告知用户工作区（veil_dir 所在目录）将落在哪里。
@@ -53,10 +57,13 @@ pub fn run(
     let password = super::prompt_new_password(password)?;
     use secrecy::ExposeSecret;
     // 第三步：提交创建——服务层生成容器、veil_dir、本机登记与链接文件。
-    let created: CreatedContainer = client.command(Command::Commit {
-        id: plan.id,
-        password: Some(password.expose_secret().into()),
-    })?;
+    let created: CreatedContainer = client.command(
+        CONTAINER_CREATE_COMMIT,
+        Credentials {
+            id: plan.id,
+            password: password.expose_secret().into(),
+        },
+    )?;
     // 创建成功后输出容器名，并展示链接、工作区与打包解包的使用说明。
     crate::outln!(
         "{}",

@@ -1,5 +1,5 @@
 # 文件作用：定义原生桥接与本机 HTTP 共用的 JSON 数据结构，客户端可单独依赖此包。
-# 依赖边界：只依赖序列化库，不引入数据库、网络运行时或平台界面。
+# 依赖边界：只依赖序列化和口令缓冲清理库，不引入数据库、网络运行时或平台界面。
 [package]
 name = "veil-protocol"
 edition.workspace = true
@@ -10,3 +10,4 @@ rust-version = "1.89"
 # 请求枚举、响应外层及冲突决议的编解码；偏好值保留 JSON 原始类型。
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+zeroize = "1.9"

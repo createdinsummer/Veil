@@ -20,7 +20,7 @@
 //! 并在已知登记范围内检查容器身份与目录冲突；检查不是对所有磁盘的穷举，也不能替代实际创建/删除的并发协议。
 use crate::{
     error::{Result, VeilError},
-    link::{LINK_EXTENSION, VeilLink},
+    link::VeilLink,
     storage::{
         app::{AppStore, Space},
         invalid,
@@ -226,7 +226,7 @@ impl AppConfig {
     /// 返回值：Ok(AppStore)，绑定 directory 下的 app.db。
     /// 异常：打开、初始化或校验应用库失败传播 VeilError。
     /// 注意事项：每次返回独立访问包装，底层连接可能来自连接池，不能说每次都新建并关闭原生连接；不会自动重载 self 的视图字段。
-    fn store(&self) -> Result<AppStore> {
+    pub(crate) fn store(&self) -> Result<AppStore> {
         AppStore::open(&self.directory)
     }
     /// 功能：提供此配置视图对应的数据库路径，供显式重载和诊断使用。
@@ -527,149 +527,7 @@ impl AppConfig {
     pub fn get_veil_dir(&self, input: &str) -> Result<PathBuf> {
         Ok(self.find_container(input)?.veil_dir)
     }
-    /// 功能：用本机登记唯一定位容器，并拒绝不可访问空间或同 ID 多副本，保护后续操作不指向错误位置。
-    /// 入参：self: &AppConfig；input: &str，与每条登记的 div_id 或 cached_name 精确比较。
-    /// 返回值：唯一匹配时 Ok(ResolvedVeil)，link_path=None、recovered_link=false，目录由空间根加容器 ID 得到。
-    /// 异常：匹配零条为 VeilNotFound、多条为 VeilNameAmbiguous；空间引用非法、未绑定/库文件缺失、重复实际副本或数据库/I/O 错误也会失败。
-    /// 注意事项：不优先 ID 匹配，不读取加密库核验内容；遇到不可用匹配会直接返回，不等收集完全部重名项。
-    /// 检查分多次读取且不持长事务；缺库时尽力写 observe_unavailable，写观察失败不会替代原不可用结果。
-    fn find_container(&self, input: &str) -> Result<ResolvedVeil> {
-        let store = self.store()?;
-        let spaces = store.spaces()?;
-        // 收集所有匹配（按 ID 或缓存名）的登记。
-        // matches 暂存全部可成功定位的匹配入口；每项对应一个容器登记，用数量判断唯一性，
-        // 并不按 ID 精确匹配优先于同名匹配排序。
-        let mut matches = Vec::new();
-        // 遍历登记：每条代表一个本机已知容器入口。
-        for r in store.registrations()? {
-            if r.div_id != input && r.cached_name != input {
-                continue;
-            }
-            let space = spaces
-                .iter()
-                .find(|s| s.id == r.space_id)
-                .ok_or_else(|| invalid("空间引用无效"))?;
-            // 空间未绑定本机目录时无法定位容器文件。
-            let root = space
-                .local_path
-                .as_ref()
-                .ok_or_else(|| VeilError::VolumeUnavailable("空间尚未绑定目录".into()))?;
-            let directory = root.join(&r.div_id);
-            // 容器数据库文件不存在：目录当前不可用（如移动硬盘未挂载），
-            // 顺手把观察状态写回，供界面提示而不是误判为已删除。
-            if !directory.join(veil_core::database::CONTAINER_DB).is_file() {
-                let _ = store.observe_unavailable(&r.div_id);
-                return Err(VeilError::VolumeUnavailable("容器目录当前不可用".into()));
-            }
-            // 复查所有空间下的同名目录：任何其他位置出现同 ID 实际副本都拒绝。
-            for s in &spaces {
-                if let Some(other) = &s.local_path {
-                    let candidate = other.join(&r.div_id);
-                    if candidate.is_dir()
-                        && std::fs::canonicalize(candidate)? != std::fs::canonicalize(&directory)?
-                    {
-                        return Err(VeilError::VeilIdConflict("同 ID 存在多个实际副本".into()));
-                    }
-                }
-            }
-            matches.push(ResolvedVeil {
-                veil_id: r.div_id,
-                veil_name: r.cached_name,
-                veil_dir: directory,
-                link_path: None,
-                recovered_link: false,
-            });
-        }
-        // 名称匹配到多个容器：要求用户用 ID 或目录消除歧义。
-        if matches.len() > 1 {
-            return Err(VeilError::VeilNameAmbiguous(input.into()));
-        }
-        matches
-            .pop()
-            .ok_or_else(|| VeilError::VeilNotFound(input.into()))
-    }
-    /// 功能：核对用户给定目录是否就是本机登记的同一容器位置，避免目录漂移或副本混淆。
-    /// 入参：self: &AppConfig；path: &Path 为现有目录路径，会解析符号链接并规范化。
-    /// 返回值：目录名查到的唯一登记与实际路径相同后返回 Ok(ResolvedVeil)。
-    /// 异常：路径不可解析、目录名非 UTF-8、登记查找失败或路径不一致时返回相应 VeilError。
-    /// 注意事项：依赖已有本机登记，不会自动将陌生容器导入登记；不解密或验证 veil.db 内身份。
-    pub fn resolve_directory(&self, path: &Path) -> Result<ResolvedVeil> {
-        let path = std::fs::canonicalize(path)?;
-        // 目录名即容器稳定 ID。
-        let identity = path
-            .file_name()
-            .and_then(|p| p.to_str())
-            .ok_or_else(|| invalid("目录名称无效"))?;
-        let resolved = self.find_container(identity)?;
-        // 登记目录与实际目录不一致时拒绝：避免把新副本当成已登记容器打开。
-        if std::fs::canonicalize(&resolved.veil_dir)? != path {
-            return Err(VeilError::VeilIdConflict(
-                "登记目录与实际目录不一致，请先解锁登记".into(),
-            ));
-        }
-        Ok(resolved)
-    }
-    /// 功能：统一解释链接、目录或 ID/名称选择器，必要时依据本机缓存恢复丢失链接。
-    /// 入参：self: &mut AppConfig；input: &str 为用户选择文本，扩展名精确为 veil-link 时按链接解释，现有目录次之，其余按 ID/名称查找。
-    /// 返回值：Ok(ResolvedVeil)，链接分支附绝对 link_path；走缓存恢复分支时 recovered_link=true。
-    /// 异常：路径/链接内容、缓存、容器定位或链接创建失败传播 VeilError；恢复位置被另一容器链接占用为 VeilIdConflict。
-    /// 注意事项：解析会刷新链接缓存或写回缺失链接，不是纯查找；恢复使用禁止覆盖写入，若被并发占用仍重新读链接并比对 ID。
-    /// recovered_link 表示使用缓存恢复路径，即使并发写者已生成同 ID 链接也可能为 true，不证明一定由本次创建文件。
-    pub fn resolve_veil(&mut self, input: &str) -> Result<ResolvedVeil> {
-        let path = Path::new(input);
-        // 分支 1：输入是 .veil-link 文件路径。
-        if path.extension().and_then(|p| p.to_str()) == Some(LINK_EXTENSION) {
-            let absolute = crate::storage::canonical_path(path)?;
-            // 文件还在：直接读并刷新缓存；文件丢失：从本机 link_cache 恢复正文。
-            let (link, recovered) = if path.exists() {
-                (self.cache_link(path)?, false)
-            } else {
-                let record: LinkRecord = self
-                    .store()?
-                    .record(
-                        "link_cache",
-                        absolute.to_str().ok_or_else(|| invalid("链接路径无效"))?,
-                    )?
-                    .ok_or_else(|| VeilError::VeilNotFound(input.into()))?;
-                (record.link, true)
-            };
-            // 链接只是入口：真正的容器位置仍按 veil_id 从登记中解析。
-            let mut resolved = self.find_container(&link.veil.veil_id)?;
-            if recovered {
-                // 恢复：把缓存正文重新写到原路径（原位置已被别人占用则不覆盖）。
-                match link.save_new(&absolute) {
-                    Ok(()) => {}
-                    Err(VeilError::Io(error))
-                        if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(error),
-                }
-                // 写回后立刻复核该位置的链接属于同一个容器，防止并发占用。
-                let observed = self.cache_link(&absolute)?;
-                if observed.veil.veil_id != link.veil.veil_id {
-                    return Err(VeilError::VeilIdConflict(
-                        "链接位置已被另一个入口占用".into(),
-                    ));
-                }
-            }
-            resolved.link_path = Some(absolute);
-            resolved.recovered_link = recovered;
-            return Ok(resolved);
-        }
-        // 分支 2：输入是实际存在的目录。
-        if path.is_dir() {
-            return self.resolve_directory(path);
-        }
-        // 分支 3：按 ID 或展示名查登记。
-        self.find_container(input)
-    }
-    /// 功能：为创建链接的调用方沿用统一容器选择器解析与恢复规则。
-    /// 入参：self: &mut AppConfig；input: &str 为 ID、名称、现有目录或 veil-link 路径。
-    /// 返回值：resolve_veil 成功的 ResolvedVeil，含容器位置和可选链接恢复信息。
-    /// 异常：原样传播 resolve_veil 的格式、定位、缓存和文件系统错误。
-    /// 注意事项：是兼容转发，不增加额外校验；解析可能写链接文件或缓存，不应当成只读字符串转换。
-    pub fn resolve_link_target(&mut self, input: &str) -> Result<ResolvedVeil> {
-        self.resolve_veil(input)
-    }
+
     /// 功能：为本机可唯一定位的容器创建一个新的链接入口并登记其正文缓存。
     /// 入参：self: &mut AppConfig；identity: &str 为容器选择键，通常传稳定 ID；name: &str 为写入链接的展示名；path: &Path 为新链接位置。
     /// 返回值：定位及 register_link_at 完成时 Ok(())。
@@ -726,16 +584,6 @@ impl AppConfig {
         )?;
         Ok(link)
     }
-    /// 功能：从一个链接入口获得其当前登记容器目录，沿用链接缓存恢复逻辑。
-    /// 入参：self: &mut AppConfig；path: &Path 为要交给统一选择器的入口路径，须可转为 UTF-8。
-    /// 返回值：Ok(PathBuf)，为 resolve_veil 结果的 veil_dir。
-    /// 异常：路径无法转字符串、选择器解析、缓存恢复或容器定位失败传播 VeilError。
-    /// 注意事项：方法名并不强制路径扩展名，实际仍按 resolve_veil 规则分支；可能写回缺失链接或刷新缓存。
-    pub fn resolve_link_veil_dir(&mut self, path: &Path) -> Result<PathBuf> {
-        Ok(self
-            .resolve_veil(path.to_str().ok_or_else(|| invalid("路径无效"))?)?
-            .veil_dir)
-    }
 }
 /// 功能：在空间记录集合中按 ID 或名称定位唯一一条空间，供创建容器选择空间使用。
 /// 入参：spaces: &[Space] 为本机空间快照，每项是一条空间登记；name: &str 为精确匹配 ID 或名称的选择器。
@@ -754,30 +602,4 @@ fn find_space(spaces: &[Space], name: &str) -> Result<Space> {
     Ok(found[0].clone())
 }
 
-/// 设置页展示用的配置摘要：空间列表、默认空间、容器数与链接数。
-#[derive(Serialize)]
-pub struct ConfigSummary {
-    /// 空间及其容器列表的展示视图。
-    pub spaces: Vec<crate::spaces::SpaceView>,
-    /// 默认空间 ID。
-    pub default_space_id: String,
-    /// 已登记容器总数。
-    pub container_count: usize,
-    /// 链接缓存（.veil-link）总数。
-    pub link_count: usize,
-}
-/// 功能：组装设置页需要的空间列表、默认引用和容器/链接缓存数量。
-/// 入参：无，使用当前全局应用库和 spaces 展示入口。
-/// 返回值：Ok(ConfigSummary)，含 spaces、default_space_id、登记数及 link_cache 条数。
-/// 异常：应用库打开、默认空间初始化、空间展示或记录读取/解析失败传播 VeilError。
-/// 注意事项：分次查询并可能初始化默认空间，不保证列表与计数来自同一个事务快照；链接数是缓存数量，不保证每个文件仍存在。
-pub(crate) fn summary() -> Result<ConfigSummary> {
-    let mut store = AppStore::global()?;
-    let default = store.default_space()?;
-    Ok(ConfigSummary {
-        spaces: crate::spaces::list_spaces()?,
-        default_space_id: default.id,
-        container_count: store.registrations()?.len(),
-        link_count: store.records::<LinkRecord>("link_cache", u32::MAX)?.len(),
-    })
-}
+pub use crate::settings::summary::ConfigSummary;

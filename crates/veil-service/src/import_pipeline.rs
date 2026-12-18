@@ -14,7 +14,7 @@
 //! 依赖能力：
 //! - veil_core::queue：有界/无界队列（削峰：收集阶段不阻塞、执行阶段限流）
 //! - veil_ops：VeilManager 的批量写入与批量提交
-//! - transfer_conflicts：同名冲突的用户决策队列
+//! - transfer::queue：同名冲突的用户决策队列
 //! - batch_policy：用户设置驱动的批大小与间隔
 //!
 //! 整体业务目标：扫描与核对可随时被取消；加密执行限流为有限个并发
@@ -23,7 +23,7 @@ use crate::{
     batch_policy::{BatchPolicy, ListenControl, load_policy},
     comparison::{ComparisonChecks, ComparisonState, FileInput, compare_files},
     error::{Result, VeilError},
-    session::{ContainerView, ServiceError, SessionImportAction},
+    session::{ServiceError, SessionImportAction},
     storage::{container, invalid},
     veil_ops::{AddFileSpec, ImportBatchContext, LockedDirectory, VeilManager},
 };
@@ -41,8 +41,8 @@ use veil_core::{
     version::VersionSnapshot,
 };
 
-pub use crate::transfer_conflicts::{ConflictBatch, ConflictView};
-use crate::transfer_conflicts::{ConflictQueue, Waiting};
+pub use crate::transfer::queue::{ConflictBatch, ConflictView};
+use crate::transfer::queue::{ConflictQueue, Waiting};
 /// 导入冲突队列的别名：队列项是 Work（等待用户决定覆盖/跳过的文件）。
 pub(crate) type ImportConflictQueue = ConflictQueue<Work>;
 
@@ -709,34 +709,6 @@ fn retry_work(mut work: Work, error: VeilError, feedback: &Sender<Work>, shared:
         work.error = Some(error.to_string());
     }
     let _ = send(feedback, work, shared);
-}
-
-/// 执行常规多来源导入并读取完成后的容器展示视图。
-/// 入参：manager/password 为目标；sources（`Vec<String>`）每项本地文件/目录；directory 为导入根；progress_state 为任务进度；control（&`Arc<ImportConflictQueue>`）接收外部冲突决策。
-/// 返回值：流水线成功且重新读取元数据成功后返回 ContainerView。
-/// 异常：输入、取消、文件失败或最后读取视图失败返回 ServiceError。
-/// 注意事项：最后读取失败也可能发生在导入已完成之后；调用线程应已绑定进度上下文，控制队列需由外部轮询并决策。
-pub(crate) fn run(
-    manager: &VeilManager,
-    password: &str,
-    sources: Vec<String>,
-    directory: String,
-    progress_state: &progress::Progress,
-    control: &Arc<ImportConflictQueue>,
-) -> std::result::Result<ContainerView, ServiceError> {
-    run_mapped(
-        manager,
-        password,
-        sources,
-        directory,
-        progress_state,
-        control,
-        None,
-    )?;
-    Ok(super::session::container_view(
-        &manager.veil_dir,
-        &manager.read_meta(password)?,
-    ))
 }
 
 /// 协调扫描、冲突核对、并行加密和主线程分批提交，支持单来源目标映射。

@@ -6,7 +6,7 @@ import ImageIO
 import UniformTypeIdentifiers
 
 /// 一条导入/导出冲突：目标位置已存在同名条目，需要用户决定覆盖还是跳过。
-/// 来自poll_*_conflicts；相关任务等待选择时，其他无冲突文件仍可能继续处理。
+/// 来自 transfer/conflicts，按方向读取当前展示批次；相关任务等待选择时，其他无冲突文件仍可能继续处理。
 struct ImportConflict: Decodable, Identifiable, Sendable {
     /// 冲突目标路径：导入为容器内部路径，导出为外部位置，同时作本批列表标识。
     let target: String
@@ -153,7 +153,7 @@ extension ServiceClient {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { AppLog.attempt { try FileManager.default.removeItem(at: folder) } }
         let url = folder.appendingPathComponent("preview")
-        try await execute(NativeRequest(operation: "preview_to_path", name: name, destination: url.path))
+        try await execute(NativeRequest(route: .filePreview, name: name, destination: url.path))
         return try Data(contentsOf: url)
     }
 

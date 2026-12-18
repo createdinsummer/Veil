@@ -7,6 +7,7 @@
 
 mod api;
 mod events;
+mod routes;
 
 use hyper::server::conn::http1;
 use hyper_util::{
@@ -25,7 +26,7 @@ use tokio::{
     runtime,
     sync::{Semaphore, oneshot},
 };
-use veil_service::{ServiceRequest, VeilService};
+use veil_service::VeilService;
 use zeroize::Zeroizing;
 
 /// 每个实例独立持有的服务状态。克隆 Arc 只延长同一份状态的生命周期。
@@ -96,7 +97,7 @@ impl Server {
                 drop(runtime);
                 // 显式锁定以清理当前容器的缓存连接。后台清理线程也持有会话引用，
                 // 单靠最后一个服务句柄的析构不能保证触发缓存失效。
-                let _ = session.service.execute(ServiceRequest::LockContainer);
+                let _ = veil_service::container::lock::execute(&session.service);
             })?;
         Ok(Self {
             address,

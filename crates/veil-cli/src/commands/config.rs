@@ -7,7 +7,8 @@
 use crate::error::Result;
 use crate::i18n;
 use colored::Colorize;
-use veil_protocol::command::{Command, HintLevel};
+use veil_protocol::command::HintLevel;
+use veil_protocol::params::*;
 
 /// 设置命令只读取展示所需字段，忽略空间中嵌套的容器清单。
 #[derive(serde::Deserialize)]
@@ -48,14 +49,14 @@ pub fn run(hint_level: Option<String>, _show: bool) -> Result<()> {
 fn show_config() -> Result<()> {
     // effective_level 同时考虑配置文件与 VEIL_HINTS，展示用户真正会看到的级别。
     let client = super::Client::new()?;
-    let config: Summary = client.command(Command::ConfigSummary {})?;
+    let config: Summary = client.command(SETTINGS_SUMMARY, Empty {})?;
     let effective_level = crate::hints::current_level();
 
     crate::outln!("\n{}", i18n::t("config.title").cyan().bold());
     crate::outln!();
 
     // 本机配置文件（app.db）路径；展示失败不致命，静默跳过。
-    if let Ok(path) = client.command::<std::path::PathBuf>(Command::ConfigPath {}) {
+    if let Ok(path) = client.command::<std::path::PathBuf>(SETTINGS_PATH, Empty {}) {
         crate::outln!(
             "  {}",
             i18n::t1("config.path", "path", &path.display().to_string()).bright_black()
