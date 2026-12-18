@@ -5,7 +5,7 @@
 use crate::{Session, api::error};
 use axum::{
     extract::{
-        State,
+        Extension,
         ws::{Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection},
     },
     http::StatusCode,
@@ -20,7 +20,7 @@ use veil_protocol::Event;
 /// 异常：升级后断连只回收该订阅，不影响原业务请求。
 /// 注意事项：通知连接不接收业务正文，对入站帧和整条消息都设置小上限。
 pub(super) async fn subscribe(
-    State(session): State<Arc<Session>>,
+    Extension(session): Extension<Arc<Session>>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let Ok(upgrade) = upgrade else {

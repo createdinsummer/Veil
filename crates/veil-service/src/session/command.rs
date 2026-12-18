@@ -32,6 +32,7 @@ impl VeilService {
         serde_json::to_writer(std::io::sink(), &data)
             .map_err(|_| ServiceError::UnexpectedResponse)?;
         *self
+            .tasks
             .plan
             .lock()
             .map_err(|_| ServiceError::StateUnavailable)? = Some((id, plan));
@@ -43,7 +44,8 @@ impl VeilService {
         id: &str,
         accept: fn(&Plan) -> bool,
     ) -> Result<Plan, ServiceError> {
-        self.plan
+        self.tasks
+            .plan
             .lock()
             .map_err(|_| ServiceError::StateUnavailable)?
             .take_if(|(key, p)| key == id && !matches!(p, Plan::Container(_)) && accept(p))
@@ -53,6 +55,7 @@ impl VeilService {
     /// 克隆轻量定位信息，不把密码和密钥写入计划槽。
     pub(crate) fn handle(&self, id: &str) -> Result<ContainerHandle, ServiceError> {
         match self
+            .tasks
             .plan
             .lock()
             .map_err(|_| ServiceError::StateUnavailable)?
@@ -72,7 +75,7 @@ impl VeilService {
         let handle = self.handle(id)?;
         self.run("OperatePrepared", || {
             veil_core::logging::remember_sensitive(password);
-            let _locks = Self::space_lock_for_container(handle.id())?;
+            let _locks = crate::session::space_lock_for_container(handle.id())?;
             work(&handle.manager())
         })
     }

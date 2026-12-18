@@ -331,3 +331,8 @@ pub const SETTINGS_HINT_LEVEL_SET: &str = "/v1/settings/hint_level/set";
 pub const SETTINGS_SHOULD_SHOW_HINT: &str = "/v1/settings/should_show_hint";
 
 pub const DIAGNOSTICS_EXPORT_LOGS: &str = "/v1/diagnostics/export_logs";
+
+/// 独立容器会话。仍需端点 Bearer，后续请求通过请求头选择会话。
+pub const SESSION_OPEN: &str = "/v1/session/open";
+pub const SESSION_CREATE: &str = "/v1/session/create";
+pub const SESSION_HEADER: &str = "x-veil-session";

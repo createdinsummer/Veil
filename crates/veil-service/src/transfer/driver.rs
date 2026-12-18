@@ -132,16 +132,52 @@ pub(crate) enum Driver<'a, W> {
     },
     Network {
         progress: &'a Progress,
-        slot: &'a Mutex<Option<Arc<ConflictQueue<W>>>>,
+        slot: &'a ConflictSlot<W>,
     },
 }
 
-/// 登记随工作作用域释放，避免异常退出后客户端仍可查询上一批冲突。
-pub(crate) struct Registration<'a, W>(pub(crate) &'a Mutex<Option<Arc<ConflictQueue<W>>>>);
+/// 队列只在请求运行期间可见，登记锁不跨越管线执行。
+pub(crate) struct ConflictSlot<W>(Mutex<Option<Arc<ConflictQueue<W>>>>);
+
+impl<W> Default for ConflictSlot<W> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl<W> ConflictSlot<W> {
+    pub(crate) fn current(&self) -> Result<Option<Arc<ConflictQueue<W>>>, ServiceError> {
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| ServiceError::StateUnavailable)?
+            .clone())
+    }
+
+    pub(crate) fn run<R>(
+        &self,
+        work: impl FnOnce(&Arc<ConflictQueue<W>>) -> Result<R, ServiceError>,
+    ) -> Result<R, ServiceError> {
+        let queue = Arc::new(ConflictQueue::default());
+        let _registered = self.register(&queue)?;
+        work(&queue)
+    }
+
+    fn register(&self, queue: &Arc<ConflictQueue<W>>) -> Result<Registration<'_, W>, ServiceError> {
+        let mut slot = self.0.lock().map_err(|_| ServiceError::StateUnavailable)?;
+        if slot.is_some() {
+            return Err(ServiceError::InvalidInput("已有传输正在等待冲突决议"));
+        }
+        *slot = Some(queue.clone());
+        Ok(Registration(self))
+    }
+}
+
+struct Registration<'a, W>(&'a ConflictSlot<W>);
 impl<W> Drop for Registration<'_, W> {
     fn drop(&mut self) {
-        if let Ok(mut slot) = self.0.lock() {
-            *slot = None;
+        if let Ok(mut slot) = self.0.0.lock() {
+            *slot = None
         }
     }
 }
@@ -171,9 +207,7 @@ impl<W: Send> Driver<'_, W> {
                 drive(operation, progress, control, work, decide, report)
             }
             Self::Network { slot, .. } => {
-                *slot.lock().map_err(|_| ServiceError::StateUnavailable)? =
-                    Some(Arc::clone(control));
-                let _registration = Registration(slot);
+                let _registration = slot.register(control)?;
                 let _scope = progress.begin(operation);
                 let result = work();
                 if progress.snapshot().cancel_requested {

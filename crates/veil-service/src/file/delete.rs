@@ -12,11 +12,18 @@ pub fn execute(
     service: &VeilService,
     name: &str,
 ) -> std::result::Result<ContainerView, ServiceError> {
-    service.run("RemoveSessionPath", || service.remove_path(name))
+    service.run_session("RemoveSessionPath", |session| {
+        remove_path(
+            session,
+            name,
+            &service.resources.deletions,
+            &service.resources.garbage,
+        )
+    })
 }
 
 /// 按已定位容器内的 path 删除文件或整棵子树。
-/// 核对实例句柄后在空间和容器共享锁内执行。密码仅在本次操作使用，错误沿用服务分类。
+/// 核对实例句柄后在空间和容器共享锁内执行。密钥仅在本次操作使用，错误沿用服务分类。
 pub fn mapped(
     service: &VeilService,
     id: &str,
@@ -28,28 +35,25 @@ pub fn mapped(
     })
 }
 
-impl VeilService {
-    /// 逻辑删除会话节点后投递失引用密文，并返回刷新视图。
-    /// 入参：name（&str）为容器内部文件或目录路径。
-    /// 返回值：删除后重新读取的ContainerView。
-    /// 异常：未解锁、状态/生命周期/路径/租约/数据库错误或最后视图读取失败返回ServiceError。
-    /// 注意事项：持Session Mutex直到删除与刷新结束；回收异步且队列满不反馈，最后读取失败也不恢复已删除引用。
-    fn remove_path(&self, name: &str) -> Result<ContainerView, ServiceError> {
-        let session = self
-            .session
-            .lock()
-            .map_err(|_| ServiceError::StateUnavailable)?;
-        let session = session.as_ref().ok_or(ServiceError::NotOpen)?;
-        let _space_lock = Self::space_lock_for_container(&session.veil_id)?;
-        let manager = VeilManager::for_veil(session.path.clone(), session.veil_id.clone());
-        let (_, ciphers) = manager.remove_path_deferred(name, session.password.as_str())?;
-        self.deletions.enqueue(ciphers);
-        self.garbage.schedule();
-        Ok(container_view(
-            &session.path,
-            &manager.read_meta(session.password.as_str())?,
-        ))
-    }
+/// 逻辑删除会话节点后投递失引用密文，并返回刷新视图。
+/// 入参：name（&str）为容器内部文件或目录路径。
+/// 返回值：删除后重新读取的ContainerView。
+/// 异常：未解锁、状态/生命周期/路径/租约/数据库错误或最后视图读取失败返回ServiceError。
+/// 注意事项：持有会话引用直到删除与刷新结束；回收异步且队列满不反馈，最后读取失败也不恢复已删除引用。
+fn remove_path(
+    session: &crate::session::Session,
+    name: &str,
+    deletions: &crate::deletion_queue::PhysicalDeletionQueue,
+    garbage: &crate::session::GarbageCollectionQueue,
+) -> Result<ContainerView, ServiceError> {
+    let manager = session.manager();
+    let (_, ciphers) = manager.remove_path_deferred(name, session.keys.database.as_str())?;
+    deletions.enqueue(ciphers);
+    garbage.schedule();
+    Ok(container_view(
+        session.path(),
+        &manager.read_meta(session.keys.database.as_str())?,
+    ))
 }
 
 impl VeilManager {

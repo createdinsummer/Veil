@@ -16,55 +16,47 @@ pub fn execute(
     directory: &str,
     name: &str,
 ) -> std::result::Result<ContainerView, ServiceError> {
-    service.run("CreateSessionDirectory", || {
-        service.create_session_directory(directory, name)
+    service.run_session("CreateSessionDirectory", |session| {
+        create_session_directory(session, directory, name)
     })
 }
 
-impl VeilService {
-    /// 在当前会话已有父目录下创建指定名称的子目录。
-    /// 入参：directory（&str）为父逻辑路径，空为根；name（&str）须非空白且不是“.”/“..”，不含“/”、反斜杠或NUL，按原文保存。
-    /// 返回值：创建后ContainerView；同路径已有目录可成功复用。
-    /// 异常：名称/父类型无效、未解锁、生命周期/资源冲突、数据库或刷新失败返回ServiceError。
-    /// 注意事项：先查询父类型再创建，实际创建事务重检结构；持会话Mutex阻塞其他主会话操作。无100字符或一般控制字符校验，返回错误可能目录已建成。
-    fn create_session_directory(
-        &self,
-        directory: &str,
-        name: &str,
-    ) -> Result<ContainerView, ServiceError> {
-        if name.trim().is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0'])
-        {
-            return Err(ServiceError::InvalidInput("文件夹名称无效"));
-        }
-        let directory = if directory.is_empty() {
-            String::new()
-        } else {
-            crate::veil_ops::normalize_veil_dir(directory)?
-        };
-        let session = self
-            .session
-            .lock()
-            .map_err(|_| ServiceError::StateUnavailable)?;
-        let session = session.as_ref().ok_or(ServiceError::NotOpen)?;
-        let _space_lock = Self::space_lock_for_container(&session.veil_id)?;
-        let manager = VeilManager::for_veil(session.path.clone(), session.veil_id.clone());
-        if !matches!(
-            manager.path_kind(&directory, session.password.as_str())?,
-            crate::veil_ops::ContainerPathKind::Directory(_)
-        ) {
-            return Err(ServiceError::InvalidInput("目标位置不是有效文件夹"));
-        }
-        let path = if directory.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{directory}/{name}")
-        };
-        manager.create_directory(&path, session.password.as_str())?;
-        Ok(container_view(
-            &session.path,
-            &manager.read_meta(session.password.as_str())?,
-        ))
+/// 在当前会话已有父目录下创建指定名称的子目录。
+/// 入参：directory（&str）为父逻辑路径，空为根；name（&str）须非空白且不是“.”/“..”，不含“/”、反斜杠或NUL，按原文保存。
+/// 返回值：创建后ContainerView；同路径已有目录可成功复用。
+/// 异常：名称/父类型无效、未解锁、生命周期/资源冲突、数据库或刷新失败返回ServiceError。
+/// 注意事项：先查询父类型再创建，实际创建事务重检结构；无100字符或一般控制字符校验，返回错误可能目录已建成。
+fn create_session_directory(
+    session: &crate::session::Session,
+    directory: &str,
+    name: &str,
+) -> Result<ContainerView, ServiceError> {
+    if name.trim().is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+        return Err(ServiceError::InvalidInput("文件夹名称无效"));
     }
+    let directory = if directory.is_empty() {
+        String::new()
+    } else {
+        crate::veil_ops::normalize_veil_dir(directory)?
+    };
+
+    let manager = session.manager();
+    if !matches!(
+        manager.path_kind(&directory, session.keys.database.as_str())?,
+        crate::veil_ops::ContainerPathKind::Directory(_)
+    ) {
+        return Err(ServiceError::InvalidInput("目标位置不是有效文件夹"));
+    }
+    let path = if directory.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{directory}/{name}")
+    };
+    manager.create_directory(&path, session.keys.database.as_str())?;
+    Ok(container_view(
+        session.path(),
+        &manager.read_meta(session.keys.database.as_str())?,
+    ))
 }
 
 impl VeilManager {

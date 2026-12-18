@@ -26,28 +26,33 @@ pub fn execute(
     service.trace("ImportPackageInSpace", true, || {
         veil_core::logging::remember_sensitive(&password);
         service.transfer(Operation::ImportPackage, || {
-            let _space_lock = VeilService::space_lock_for_selector(&space)?;
-            crate::spaces::ensure_space_available(&space)?;
-            let password = Zeroizing::new(password);
-            let link = crate::config::AppConfig::config_path()?
-                .parent()
-                .ok_or(ServiceError::InvalidInput("应用目录无效"))?
-                .join("links")
-                .join(format!("{}.veil-link", crate::storage::id()));
-            let plan = prepare_unpack(UnpackOptions {
-                package_path: &path,
-                name: None,
-                work_name: Some(&space),
-                link_output: link.to_str(),
-            })?;
-            // 此调用成功已还原并登记容器；下面open失败不会撤销已完成的还原。
-            let unpacked = commit_unpack(plan, password.as_str())?;
-            service.open(
-                unpacked.directory.to_string_lossy().into_owned(),
-                password.to_string(),
-            )
+            service.install(|| unpack_session(path, space, password))
         })
     })
+}
+
+fn unpack_session(
+    path: String,
+    space: String,
+    password: String,
+) -> Result<(std::sync::Arc<crate::session::Session>, ContainerView), ServiceError> {
+    let _space_lock = crate::session::space_lock_for_selector(&space)?;
+    crate::spaces::ensure_space_available(&space)?;
+    let password = Zeroizing::new(password);
+    let link = crate::config::AppConfig::config_path()?
+        .parent()
+        .ok_or(ServiceError::InvalidInput("应用目录无效"))?
+        .join("links")
+        .join(format!("{}.veil-link", crate::storage::id()));
+    let plan = prepare_unpack(UnpackOptions {
+        package_path: &path,
+        name: None,
+        work_name: Some(&space),
+        link_output: link.to_str(),
+    })?;
+    // 此调用成功已还原并登记容器；下面open失败不会撤销已完成的还原。
+    let unpacked = commit_unpack(plan, password.as_str())?;
+    crate::container::open::unlock(unpacked.directory.to_string_lossy().into_owned(), password)
 }
 
 use crate::session::{Plan, invalid_plan};

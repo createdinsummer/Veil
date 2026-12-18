@@ -4,6 +4,7 @@
 //! 安全边界：先认证再读取业务正文，不回显反序列化错误、内部错误链或请求密码。
 
 use crate::{Session, events};
+use axum::Extension;
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
@@ -15,6 +16,9 @@ use axum::{
 };
 use std::{sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
+use veil_protocol::params::{
+    CreateContainer, OpenContainer, SESSION_CREATE, SESSION_HEADER, SESSION_OPEN,
+};
 use veil_protocol::{CALL_PATH, EVENTS_PATH, MAX_REQUEST_BYTES, Request, Response as Reply};
 use veil_service::{
     ServiceError,
@@ -30,6 +34,8 @@ pub(super) fn router(session: Arc<Session>) -> Router {
     Router::new()
         .merge(crate::routes::router())
         .route(CALL_PATH, post(call))
+        .route(SESSION_OPEN, post(open_session))
+        .route(SESSION_CREATE, post(create_session))
         .route(EVENTS_PATH, get(events::subscribe))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "NOT_FOUND", "接口不存在") })
         .method_not_allowed_fallback(|| async {
@@ -53,7 +59,7 @@ pub(super) fn router(session: Arc<Session>) -> Router {
 /// 注意事项：回环地址只限制网络可达性，不标识调用方；固定长度令牌使用常数时间比对。
 async fn authenticate(
     State(session): State<Arc<Session>>,
-    request: HttpRequest,
+    mut request: HttpRequest,
     next: Next,
 ) -> Response {
     let mut headers = request.headers().get_all(header::AUTHORIZATION).iter();
@@ -71,7 +77,33 @@ async fn authenticate(
     } else if request.uri().query().is_some() {
         error(StatusCode::BAD_REQUEST, "INVALID_REQUEST", "不支持查询参数")
     } else {
-        next.run(request).await
+        let mut tokens = request.headers().get_all(SESSION_HEADER).iter();
+        if let Some(value) = tokens.next() {
+            let Ok(token) = value.to_str() else {
+                return invalid_session(request).await;
+            };
+            if tokens.next().is_some()
+                || matches!(request.uri().path(), SESSION_OPEN | SESSION_CREATE)
+            {
+                return invalid_session(request).await;
+            }
+            let Ok((service, operation)) = session.pool.lookup(token) else {
+                return invalid_session(request).await;
+            };
+            request.headers_mut().remove(SESSION_HEADER);
+            let selected = Arc::new(Session {
+                service,
+                operation,
+                pool: session.pool.clone(),
+                token: session.token.clone(),
+                subscribers: session.subscribers.clone(),
+            });
+            request.extensions_mut().insert(selected);
+            next.run(request).await
+        } else {
+            request.extensions_mut().insert(session);
+            next.run(request).await
+        }
     };
     response
         .headers_mut()
@@ -94,7 +126,7 @@ pub(crate) fn endpoint<A: serde::de::DeserializeOwned + Send + 'static>(
     handler: fn(&veil_service::VeilService, A) -> Outcome,
 ) -> axum::routing::MethodRouter<Arc<Session>> {
     post(
-        move |State(session): State<Arc<Session>>, request: HttpRequest| async move {
+        move |Extension(session): Extension<Arc<Session>>, request: HttpRequest| async move {
             let input = match decode::<A>(request).await {
                 Ok(input) => input,
                 Err(response) => return response,
@@ -147,7 +179,7 @@ async fn decode<A: serde::de::DeserializeOwned>(request: HttpRequest) -> Result<
 }
 
 /// 兼容原生带标签的调用。新路由无需创建 Request 或匹配操作名。
-async fn call(State(session): State<Arc<Session>>, request: HttpRequest) -> Response {
+async fn call(Extension(session): Extension<Arc<Session>>, request: HttpRequest) -> Response {
     let command = match decode::<Request>(request).await {
         Ok(command) => command,
         Err(response) => return response,
@@ -290,4 +322,52 @@ fn internal_error() -> Response {
         "INTERNAL_ERROR",
         "本次操作未完成",
     )
+}
+
+async fn invalid_session(request: HttpRequest) -> Response {
+    // 已完成端点认证，消费受限的请求体，避免带正文的客户端只收到 TCP reset。
+    let _ = tokio::time::timeout(Duration::from_secs(1), read_body(request.into_body())).await;
+    let mut response = error(StatusCode::UNAUTHORIZED, "INVALID_SESSION", "容器会话无效");
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn open_session(State(session): State<Arc<Session>>, request: HttpRequest) -> Response {
+    let input = match decode::<OpenContainer>(request).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    issue_session(move || session.pool.open(input.path, input.password.into_string())).await
+}
+
+async fn create_session(State(session): State<Arc<Session>>, request: HttpRequest) -> Response {
+    let input = match decode::<CreateContainer>(request).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    issue_session(move || {
+        session
+            .pool
+            .create(input.space, input.name, input.password.into_string())
+    })
+    .await
+}
+
+async fn issue_session(
+    work: impl FnOnce() -> Result<(Zeroizing<String>, veil_service::ContainerView), ServiceError>
+    + Send
+    + 'static,
+) -> Response {
+    tokio::task::spawn_blocking(move || match work() {
+        Ok((token, container)) => Json(Reply::Ok {
+            data: serde_json::json!({"token":token.as_str(),"container":container}),
+            unstable: false,
+        })
+        .into_response(),
+        Err(e) => service_error(e, false),
+    })
+    .await
+    .unwrap_or_else(|_| internal_error())
 }

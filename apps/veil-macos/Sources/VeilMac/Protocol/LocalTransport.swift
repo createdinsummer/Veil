@@ -19,8 +19,8 @@ enum ServiceRoute: String, Sendable {
     case spaceDelete = "space/delete"
     case spaceDeleteRecord = "space/delete_record"
     case containerDelete = "container/delete"
-    case containerCreate = "container/create"
-    case containerOpen = "container/open"
+    case containerCreate = "session/create"
+    case containerOpen = "session/open"
     case containerRefresh = "container/refresh"
     case containerLock = "container/lock"
     case fileCreateDirectory = "file/create_directory"
@@ -121,6 +121,11 @@ private struct Reply<Value: Decodable & Sendable>: Decodable, Sendable {
     /// 入参：decoder 为完整 HTTP 响应；返回值：当前操作的结构化响应。
     /// 异常：业务失败抛出 service，未知状态或字段类型错误拒绝解码。
     /// 注意事项：读取 null 时仍要求 data 键存在，不把失败响应解释成空列表。
+    init(data: Value, unstable: Bool) {
+        self.data = data
+        self.unstable = unstable
+    }
+
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: Keys.self)
         switch try fields.decode(String.self, forKey: .status) {
@@ -134,6 +139,11 @@ private struct Reply<Value: Decodable & Sendable>: Decodable, Sendable {
 }
 
 /// 仅用于无业务返回值的成功操作，要求对应的 JSON 载荷确实为 null。
+private struct Opened<Value: Decodable & Sendable>: Decodable, Sendable {
+    let token: String
+    let container: Value
+}
+
 private struct Empty: Decodable, Sendable {
     /// 检查完成标记；异常：非 null 载荷表明响应类型错误，调用方不得自动重放已执行操作。
     init(from decoder: Decoder) throws {
@@ -206,12 +216,13 @@ private final class LocalServer: @unchecked Sendable {
     /// 构造仅向已绑定回环端点发出的请求。
     /// 入参：route 为空表示订阅；返回值：带 Bearer 头的请求；异常：地址无效时拒绝调用。
     /// 注意事项：口令和令牌不放入 URL，所有命令均走 POST。
-    private func request(route: ServiceRoute?) throws -> URLRequest {
+    private func request(route: ServiceRoute?, token: String?) throws -> URLRequest {
         let path = route.map { "http://\(endpoint.address)/v1/\($0.rawValue)" }
             ?? "ws://\(endpoint.address)/v1/events"
         guard let url = URL(string: path) else { throw ClientError.invalidResponse }
         var request = URLRequest(url: url)
         request.setValue("Bearer " + endpoint.token, forHTTPHeaderField: "Authorization")
+        request.setValue(token, forHTTPHeaderField: "X-Veil-Session")
         return request
     }
 
@@ -219,11 +230,11 @@ private final class LocalServer: @unchecked Sendable {
     /// 入参：command 为公共请求，Value 为预期响应类型；返回值：解码后的成功载荷与稳定性标记。
     /// 异常：网络、服务和解码错误原样上抛；不自动重试可能已提交的写操作。
     /// 注意事项：保持端点和文件授权至原始请求返回，清零只覆盖当前编码缓冲。
-    func call<Value: Decodable & Sendable>(_ command: NativeRequest, as: Value.Type) async throws -> Reply<Value> {
+    func call<Value: Decodable & Sendable>(_ command: NativeRequest, token: String?, as: Value.Type) async throws -> Reply<Value> {
         defer { withExtendedLifetime(self) {} }
         var input = try JSONEncoder().encode(command)
         defer { input.resetBytes(in: 0..<input.count) }
-        var call = try request(route: command.route)
+        var call = try request(route: command.route, token: token)
         call.httpMethod = "POST"
         call.setValue("application/json", forHTTPHeaderField: "Content-Type")
         call.httpBody = input
@@ -237,10 +248,9 @@ private final class LocalServer: @unchecked Sendable {
     /// 入参：continuation 为界面消费端；返回值：消费端取消时结束。
     /// 异常：握手、接收或帧格式失败时降级轮询；停止订阅不会取消业务。
     /// 注意事项：只保留最新一帧，客户端调用取消或完成时再单独查询最终进度。
-    func subscribe(_ continuation: AsyncStream<ClientProgress>.Continuation) async {
-        defer { continuation.finish() }
+    func subscribe(_ continuation: AsyncStream<ClientProgress>.Continuation, token: String?) async {
         do {
-            let socket = session.webSocketTask(with: try request(route: nil))
+            let socket = session.webSocketTask(with: try request(route: nil, token: token))
             socket.resume()
             defer { socket.cancel(with: .normalClosure, reason: nil) }
             try await withTaskCancellationHandler {
@@ -252,7 +262,7 @@ private final class LocalServer: @unchecked Sendable {
             } onCancel: { socket.cancel(with: .goingAway, reason: nil) }
         } catch {
             while !Task.isCancelled {
-                if let reply = try? await call(NativeRequest(route: .transferProgress), as: ClientProgress.self) {
+                if let reply = try? await call(NativeRequest(route: .transferProgress), token: token, as: ClientProgress.self) {
                     continuation.yield(reply.data)
                 }
                 try? await Task.sleep(for: .milliseconds(250))
@@ -265,13 +275,57 @@ private final class LocalServer: @unchecked Sendable {
 actor ServiceClient {
     private let server = Result { try LocalServer() }
 
+    private var token: String?
+    private var generation: UInt64 = 0
+    private typealias Updates = AsyncStream<ClientProgress>.Continuation
+    private var subscriptions: [UUID: (Updates, Task<Void, Never>)] = [:]
+
+    private func select(_ next: String?) {
+        token = next
+        for (id, (continuation, reader)) in subscriptions {
+            reader.cancel()
+            startReader(id, continuation)
+        }
+    }
+
+    private func startReader(_ id: UUID, _ continuation: Updates) {
+        guard let transport = try? server.get() else { continuation.finish(); return }
+        let reader = Task { [token] in await transport.subscribe(continuation, token: token) }
+        subscriptions[id] = (continuation, reader)
+    }
+
+    private func stopReader(_ id: UUID) {
+        subscriptions.removeValue(forKey: id)?.1.cancel()
+    }
+
     /// 发送业务指令，隔离界面 Task 的取消，防止提前撤销仍在使用的文件授权。
     /// 入参：request 为业务命令；type 为 data 的目标类型；返回值：成功响应。
     /// 异常：初始化、传输或业务失败交 AppLog 处理。取消文件传输需显式发送 cancel_transfer。
     private func perform<T: Decodable & Sendable>(_ request: NativeRequest, as type: T.Type) async throws -> Reply<T> {
         do {
             let transport = try server.get()
-            return try await Task.detached { try await transport.call(request, as: type) }.value
+            let previous = token
+            let opening = request.route == .containerOpen || request.route == .containerCreate
+            if opening || request.route == .containerLock { generation &+= 1 }
+            let issued = generation
+            if opening {
+                let reply = try await Task.detached {
+                    try await transport.call(request, token: nil, as: Opened<T>.self)
+                }.value
+                let next = reply.data.token
+                guard generation == issued else {
+                    _ = try? await transport.call(NativeRequest(route: .containerLock), token: next, as: Empty.self)
+                    throw CancellationError()
+                }
+                select(next)
+                if let previous {
+                    _ = try? await transport.call(NativeRequest(route: .containerLock), token: previous, as: Empty.self)
+                }
+                return Reply(data: reply.data.container, unstable: reply.unstable)
+            }
+            let reply = try await Task.detached { try await transport.call(request, token: previous, as: type) }.value
+            if request.route == .containerLock, token == previous { select(nil) }
+            return reply
         } catch { throw AppLog.recorded(error) }
     }
 
@@ -300,9 +354,14 @@ actor ServiceClient {
     /// 注意事项：使用者结束遍历会取消接收任务；启动失败产生空流，业务调用仍会报告错误。
     nonisolated func progressUpdates() -> AsyncStream<ClientProgress> {
         AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-            guard let transport = try? server.get() else { continuation.finish(); return }
-            let reader = Task { await transport.subscribe(continuation) }
-            continuation.onTermination = { _ in reader.cancel() }
+            let id = UUID()
+            let registration = Task { await self.startReader(id, continuation) }
+            continuation.onTermination = { _ in
+                Task {
+                    await registration.value
+                    await self.stopReader(id)
+                }
+            }
         }
     }
 

@@ -13,12 +13,16 @@ pub fn get(
 
 /// 按规范文本保存级别，拒绝无效值，成功返回实际保存的枚举。
 pub fn set(service: &VeilService, level: &str) -> std::result::Result<HintLevel, ServiceError> {
-    service.run("SetHintLevel", || {
-        let level =
-            HintLevel::parse(level).ok_or(crate::workflow::WorkflowError::InvalidHintLevel)?;
-        AppStore::global()?.set_user_setting("hint_level", &serde_json::json!(level.as_str()))?;
-        Ok(level)
-    })
+    service.run("SetHintLevel", || save(level, AppStore::global))
+}
+
+fn save(
+    level: &str,
+    open: impl FnOnce() -> crate::error::Result<AppStore>,
+) -> Result<HintLevel, ServiceError> {
+    let level = HintLevel::parse(level).ok_or(crate::workflow::WorkflowError::InvalidHintLevel)?;
+    open()?.set_user_setting("hint_level", &serde_json::json!(level.as_str()))?;
+    Ok(level)
 }
 
 /// 功能：合并本次命令覆盖值与用户设置，确定实际提示策略。

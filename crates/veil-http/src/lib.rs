@@ -31,6 +31,7 @@ use zeroize::Zeroizing;
 
 /// 每个实例独立持有的服务状态。克隆 Arc 只延长同一份状态的生命周期。
 struct Session {
+    pool: Arc<veil_service::session::SessionPool<Arc<Semaphore>>>,
     /// 仅在本机调用方与服务端之间共享；不派生 Debug，不写入磁盘。
     token: Arc<Zeroizing<String>>,
     /// 同一客户端共用的容器、进度及冲突队列。
@@ -76,9 +77,14 @@ impl Server {
             let _context = runtime.enter();
             TcpListener::from_std(socket)?
         };
+        let pool = Arc::new(veil_service::session::SessionPool::new(|| {
+            Arc::new(Semaphore::new(1))
+        }));
         let session = Arc::new(Session {
+            service: pool.client(),
+            pool,
             token: Arc::clone(&token),
-            service: VeilService::default(),
+
             operation: Arc::new(Semaphore::new(1)),
             subscribers: Arc::new(Semaphore::new(4)),
         });
@@ -89,14 +95,18 @@ impl Server {
                 runtime.block_on(serve(listener, Arc::clone(&session), stopped));
                 // 单线程事件循环已退出，不能再提交新请求。阻塞任务可能刚入队还未登记
                 // 进度，重复请求协作取消，防止停服后长任务一直等待已断开的冲突处理方。
-                while session.operation.available_permits() == 0 {
+                while session.operation.available_permits() == 0
+                    || session
+                        .pool
+                        .any_context(|permit| permit.available_permits() == 0)
+                {
                     session.service.cancel_transfer();
+                    session.pool.cancel_all();
                     thread::sleep(Duration::from_millis(20));
                 }
                 // 销毁运行时会关闭连接并等待仍在执行的阻塞操作，之后再释放会话。
                 drop(runtime);
-                // 显式锁定以清理当前容器的缓存连接。后台清理线程也持有会话引用，
-                // 单靠最后一个服务句柄的析构不能保证触发缓存失效。
+                // 主动关闭兼容会话，其他令牌由会话池统一释放。
                 let _ = veil_service::container::lock::execute(&session.service);
             })?;
         Ok(Self {

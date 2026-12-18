@@ -8,6 +8,10 @@
 
 [实施附录](service-refactor-appendix.md)按 8 类列出 50 个功能文件，包括仅供内部调用的能力。三个客户端使用[独立 HTTP 路由](local-protocol.md)，旧客户端仍可通过 `/v1/call` 调用同一实现。
 
+[VeilService](../crates/veil-service/src/session/mod.rs) 管理共享资源和请求分发。[会话池](../crates/veil-service/src/session/pool.rs) 按令牌保存已解锁的会话、任务状态和传输层上下文。各令牌独立记录进度、冲突和命令计划，整个服务共用一组物理删除和垃圾回收线程。
+
+功能入口负责选择会话和登记任务。业务函数按需接收 `&Session`、进度、冲突队列或回收队列。分发入口在调用业务函数前释放会话池锁。普通操作借用会话内的容器管理器，流式传输为了绑定任务取消信号单独配置管理器。
+
 修改导入规则时，从 [file/import.rs](../crates/veil-service/src/file/import.rs) 开始。普通导入看 `execute`，图形端流式导入看 `stream`，CLI 看 `mapped` 和 `mapped_target`。两种流式入口共用 `run_mapped`，图形端传入 `None`，CLI 先解析单个目标再传入映射。批次何时提交、如何核验旧版本、失败后保留哪些文件，都在导入文件内说明。
 
 修改空间删除规则时，先确认是否涉及磁盘内容。[space/delete.rs](../crates/veil-service/src/space/delete.rs) 负责磁盘删除和嵌套登记清理，[space/delete_record.rs](../crates/veil-service/src/space/delete_record.rs) 只处理不可访问空间的本机登记。两个功能分别持锁和提交事务。

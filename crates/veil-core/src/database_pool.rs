@@ -603,12 +603,24 @@ pub fn invalidate(path: &Path) {
     let Ok(path) = canonical(path) else {
         return;
     };
+    invalidate_matching(|key| key.path == path)
+}
+
+/// 只释放指定凭证对应的连接，保留使用其他密钥的连接池。
+pub fn invalidate_credential(path: &Path, credential: &str) {
+    if let Ok(target) = PoolKey::new(path, Some(credential)) {
+        invalidate_matching(|key| {
+            key.path == target.path && key.authentication == target.authentication
+        })
+    }
+}
+
+fn invalidate_matching(matches: impl Fn(&PoolKey) -> bool) {
     let removed = {
         let mut slots = registry().lock().unwrap_or_else(|e| e.into_inner());
-        // 收集该路径的所有键（同一路径可能有不同密码版本的池，一并废弃）
         let keys = slots
             .keys()
-            .filter(|key| key.path == path)
+            .filter(|key| matches(key))
             .cloned()
             .collect::<Vec<_>>();
         keys.into_iter()

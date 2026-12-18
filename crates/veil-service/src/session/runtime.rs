@@ -2,6 +2,15 @@
 use super::{ServiceError, VeilService};
 use veil_core::protocol::Operation;
 impl VeilService {
+    /// 兼容公开 API，分发到当前令牌的传输资源。
+    pub fn transfer_progress(&self) -> veil_core::progress::Snapshot {
+        crate::transfer::progress::execute(&self.tasks.progress)
+    }
+
+    pub fn cancel_transfer(&self) -> bool {
+        crate::transfer::cancel::execute(&self.tasks.progress)
+    }
+
     /// 功能入口共用的脱敏日志和执行身份。标签仅用于诊断，不参与路由选择。
     /// 保持作用域到阻塞工作实际退出，失败沿用原错误分类及去重机制。
     pub(crate) fn run<T>(
@@ -92,9 +101,9 @@ impl VeilService {
                         Err(ServiceError::Core(veil_core::error::VeilError::Cancelled))
                     ))
             {
-                self.progress.finish_cancelled();
+                self.tasks.progress.finish_cancelled();
             } else {
-                self.progress.finish(result.is_ok());
+                self.tasks.progress.finish(result.is_ok());
             }
         }
         result
@@ -111,15 +120,16 @@ impl VeilService {
     ) -> Result<Option<veil_core::progress::Scope>, ServiceError> {
         // 串行检查 + 登记：两个传输同时开始时只有第一个能拿到进度槽。
         let _serial = self
+            .tasks
             .serial
             .lock()
             .map_err(|_| ServiceError::StateUnavailable)?;
-        let snapshot = self.progress.snapshot();
+        let snapshot = self.tasks.progress.snapshot();
         // 「正在运行」判定集中在 protocol 词汇：传输类操作且处于活动阶段。
         let active = snapshot.operation.is_transfer() && snapshot.phase.is_active();
         if active {
             return Ok(None);
         }
-        Ok(Some(self.progress.begin(operation)))
+        Ok(Some(self.tasks.progress.begin(operation)))
     }
 }

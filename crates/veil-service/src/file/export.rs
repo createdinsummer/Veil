@@ -19,7 +19,9 @@ use veil_protocol::command::TransferResult;
 /// 单文件精确导出，不覆盖已有文件。返回 unstable，临时预览另行调用同一读写能力。
 pub fn execute(service: &VeilService, name: &str, destination: &str) -> Result<bool, ServiceError> {
     service.trace("ExportSessionFile", true, || {
-        service.transfer(Operation::Export, || service.export_file(name, destination))
+        service.transfer(Operation::Export, || {
+            service.with_session(|session| export_file(session, name, destination))
+        })
     })
 }
 
@@ -31,33 +33,36 @@ pub fn stream(
 ) -> Result<(), ServiceError> {
     service.trace("StreamSessionExport", true, || {
         service.transfer(Operation::Export, || {
-            let session = service.session_snapshot()?;
-
-            let _container_locks = VeilService::space_lock_for_container(&session.veil_id)?;
-            let control = Arc::new(crate::transfer::queue::ConflictQueue::default());
-            *service
-                .exports
-                .lock()
-                .map_err(|_| ServiceError::StateUnavailable)? = Some(Arc::clone(&control));
-
-            let _registration = crate::transfer::driver::Registration(&service.exports);
-            let mut options = crate::storage::locks::default_options();
-            options.cancellation = Some(service.progress.cancellation_flag());
-            let manager =
-                VeilManager::for_veil(session.path, session.veil_id).with_lock_options(options);
-            crate::export_pipeline::run(
-                &manager,
-                &session.password,
-                names,
-                Path::new(&destination),
-                &service.progress,
-                &control,
-                true,
-            )?;
-
-            Ok(())
+            service.with_session(|session| {
+                service.tasks.exports.run(|queue| {
+                    stream_export(session, &service.tasks.progress, queue, names, destination)
+                })
+            })
         })
     })
+}
+
+fn stream_export(
+    session: &crate::session::Session,
+    progress: &veil_core::progress::Progress,
+    control: &Arc<ConflictQueue<crate::export_pipeline::Work>>,
+    names: Vec<String>,
+    destination: String,
+) -> Result<(), ServiceError> {
+    let mut options = crate::storage::locks::default_options();
+    options.cancellation = Some(progress.cancellation_flag());
+    let manager = session.manager().clone().with_lock_options(options);
+    crate::export_pipeline::run(
+        &manager,
+        &session.keys.database,
+        names,
+        Path::new(&destination),
+        progress,
+        control,
+        true,
+    )?;
+
+    Ok(())
 }
 
 /// 终端使用可复用句柄和单独的目标表达式。进度和冲突使用当前实例，任务退出时注销。
@@ -76,8 +81,8 @@ pub fn mapped(
             destination,
             password,
             Driver::Network {
-                progress: &service.progress,
-                slot: &service.exports,
+                progress: &service.tasks.progress,
+                slot: &service.tasks.exports,
             },
         )
     })
@@ -150,24 +155,26 @@ impl ContainerHandle {
     }
 }
 
-impl VeilService {
-    /// 把一个会话文件发布到精确外部目标，拒绝覆盖。
-    /// 入参：name 为内部文件路径；destination（&str）为非空本地文件路径。
-    /// 返回值：bool为底层unstable模式提示，当前申请SharedWrite，正常成功为false；不是截断或导出条数。
-    /// 异常：目标空、未打开、占用、不支持发布、密码/锁/解密/文件/数据库错误传播。
-    /// 注意事项：用Session快照完成操作，不持续持会话Mutex；单文件底层入口没有流式导出完整的父链/容器内部目标检查，调用方应提供合适位置。发布后同步失败可能已生成文件。
-    pub(crate) fn export_file(&self, name: &str, destination: &str) -> Result<bool, ServiceError> {
-        if destination.is_empty() {
-            return Err(ServiceError::InvalidInput("请选择导出位置"));
-        }
-        let session = self.session_snapshot()?;
-        let manager = VeilManager::for_veil(session.path.clone(), session.veil_id.clone());
-        Ok(manager.extract_file_without_overwrite_with_status(
-            name,
-            Path::new(destination),
-            session.password.as_str(),
-        )?)
+/// 把一个会话文件发布到精确外部目标，拒绝覆盖。
+/// 入参：name 为内部文件路径；destination（&str）为非空本地文件路径。
+/// 返回值：bool为底层unstable模式提示，当前申请SharedWrite，正常成功为false；不是截断或导出条数。
+/// 异常：目标空、未打开、占用、不支持发布、密码/锁/解密/文件/数据库错误传播。
+/// 注意事项：用Session快照完成操作，不持续持会话Mutex；单文件底层入口没有流式导出完整的父链/容器内部目标检查，调用方应提供合适位置。发布后同步失败可能已生成文件。
+pub(crate) fn export_file(
+    session: &crate::session::Session,
+    name: &str,
+    destination: &str,
+) -> Result<bool, ServiceError> {
+    if destination.is_empty() {
+        return Err(ServiceError::InvalidInput("请选择导出位置"));
     }
+
+    let manager = session.manager();
+    Ok(manager.extract_file_without_overwrite_with_status(
+        name,
+        Path::new(destination),
+        session.keys.database.as_str(),
+    )?)
 }
 
 impl VeilManager {

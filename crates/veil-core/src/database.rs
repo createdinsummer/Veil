@@ -20,7 +20,7 @@
 //! 整体业务目标：固定磁盘格式（4096 页、256000 次 PBKDF2-HMAC-SHA512、HMAC-SHA512、
 //! 零明文头、delete 日志模式），保证任何平台打开的容器都使用相同参数，并让上层
 //! 通过"实际读表"确认密码正确，而不是仅仅打开连接。
-pub use crate::database_pool::{invalidate, Connection, PoolScope};
+pub use crate::database_pool::{Connection, PoolScope, invalidate, invalidate_credential};
 use crate::error::{Result, VeilError};
 use rusqlite::{Connection as NativeConnection, OpenFlags, Transaction, TransactionBehavior};
 use std::{
@@ -367,6 +367,46 @@ pub fn rekey(conn: &NativeConnection, password: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// 输入已验证的 SQLCipher 4 连接及其口令，返回 sqlite3_key 接受的原始密钥格式。
+/// 参数和 open_native 的 KDF 配置保持一致，调用方在发布会话前验证重开。
+pub fn session_key(conn: &NativeConnection, password: &str) -> Result<zeroize::Zeroizing<String>> {
+    use zeroize::Zeroizing;
+    let salt: String = conn.query_row("PRAGMA cipher_salt", [], |row| row.get(0))?;
+    let mut salt_bytes = [0u8; 16];
+    hex::decode_to_slice(salt, &mut salt_bytes)
+        .map_err(|_| VeilError::EncryptionError("数据库密钥派生失败".into()))?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    let len =
+        i32::try_from(password.len()).map_err(|_| VeilError::InvalidFormat("密码过长".into()))?;
+    // SAFETY: 输入按字节长度借用，输出独占 32 字节，调用不保留指针。
+    let ok = unsafe {
+        openssl_sys::PKCS5_PBKDF2_HMAC(
+            password.as_ptr().cast(),
+            len,
+            salt_bytes.as_ptr(),
+            16,
+            256000,
+            openssl_sys::EVP_sha512(),
+            32,
+            key.as_mut_ptr(),
+        )
+    };
+    if ok != 1 {
+        return Err(VeilError::EncryptionError("数据库密钥派生失败".into()));
+    }
+    let mut raw = Zeroizing::new(String::with_capacity(67));
+    raw.push_str("x'");
+    let mut bytes = Zeroizing::new([0u8; 64]);
+    hex::encode_to_slice(&*key, &mut *bytes)
+        .map_err(|_| VeilError::EncryptionError("数据库密钥派生失败".into()))?;
+    raw.push_str(
+        std::str::from_utf8(&*bytes)
+            .map_err(|_| VeilError::EncryptionError("数据库密钥派生失败".into()))?,
+    );
+    raw.push('\'');
+    Ok(raw)
 }
 
 #[cfg(test)]

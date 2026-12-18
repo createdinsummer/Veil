@@ -14,7 +14,7 @@ use rusqlite::TransactionBehavior;
 /// 先释放本实例重叠会话，再取得独占锁。失败不自动重新解锁，成功后重新读取空间。
 pub fn execute(service: &VeilService, id: &str) -> Result<Vec<SpaceView>, ServiceError> {
     service.run("DeleteSpace", || {
-        service.lock_if_space_open(id)?;
+        crate::session::lock_if_space_open(service, id)?;
         delete_space(id)?;
         Ok(list_spaces()?)
     })

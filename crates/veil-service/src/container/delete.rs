@@ -11,7 +11,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior};
 /// 释放同一容器的当前会话，删除后返回本机快照。其他实例仍占用时拒绝操作。
 pub fn execute(service: &VeilService, id: &str) -> Result<Vec<SpaceView>, ServiceError> {
     service.run("DeleteContainer", || {
-        service.lock_if_open(id)?;
+        service.close(Some(id))?;
         delete_container(id)?;
         Ok(list_spaces()?)
     })

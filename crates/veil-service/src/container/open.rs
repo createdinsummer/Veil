@@ -17,68 +17,50 @@ pub fn execute(
 ) -> Result<ContainerView, ServiceError> {
     service.run("OpenContainer", || {
         veil_core::logging::remember_sensitive(&password);
-        service.open(path, password)
+        service.install(|| unlock(path, Zeroizing::new(password)))
     })
 }
 
-impl VeilService {
-    /// 解锁并登记已有容器，取得生命周期共享锁后切换主会话。
-    /// 入参：path（String）为存在的容器目录，canonicalize后保存；password（String）须非空，成功后由Session持有受零化包装副本。
-    /// 返回值：ContainerView为持生命周期锁后重新读取的元数据视图。
-    /// 异常：无效目录/密码、注册/读库/生命周期/状态锁失败返回ServiceError。
-    /// 注意事项：串行锁与会话Mutex覆盖较长的开库和登记操作。先登记再取得锁并重读；失败可能已有本机登记/缓存变化。替换旧密码不清除其他任务快照或连接池副本。
-    pub(crate) fn open(
-        &self,
-        path: String,
-        password: String,
-    ) -> Result<ContainerView, ServiceError> {
-        let _session_change = self
-            .serial
-            .lock()
-            .map_err(|_| ServiceError::StateUnavailable)?;
-        let password = Zeroizing::new(password);
-        if password.is_empty() {
-            return Err(ServiceError::InvalidInput("请输入容器密码"));
-        }
-        let path = PathBuf::from(path);
-        if !path.is_dir() {
-            return Err(ServiceError::InvalidInput("请选择有效的容器目录"));
-        }
-        let path = std::fs::canonicalize(path).map_err(|source| ServiceError::Io {
-            operation: "无法访问容器目录",
-            source,
-        })?;
-        let mut session = self
-            .session
-            .lock()
-            .map_err(|_| ServiceError::StateUnavailable)?;
-        let metadata = VeilManager::new(path.clone()).read_meta(password.as_str())?;
-        crate::config::AppConfig::load()?.register_directory(
-            &path,
-            &metadata.veil_id,
-            &metadata.veil_name,
-            &metadata.created_at,
-        )?;
-        let space_lock = Self::space_lock_for_container(&metadata.veil_id)?;
-        let metadata = VeilManager::new(path.clone()).read_meta(password.as_str())?;
-        let view = container_view(&path, &metadata);
-        *self
-            .directory
-            .write()
-            .map_err(|_| ServiceError::StateUnavailable)? = Some(path.clone());
-        if let Some(previous) = session.as_ref() {
-            veil_core::database::invalidate(&previous.path.join(veil_core::database::CONTAINER_DB));
-        }
-        *self
-            .lifecycle_locks
-            .lock()
-            .map_err(|_| ServiceError::StateUnavailable)? = space_lock;
-        *session = Some(Session {
-            path,
-            veil_id: metadata.veil_id.clone(),
-            password,
-        });
-        self.garbage.schedule();
-        Ok(view)
+/// 构造完整解锁结果，由分发入口决定注册令牌还是更新兼容会话。
+pub(crate) fn unlock(
+    path: String,
+    password: Zeroizing<String>,
+) -> Result<(std::sync::Arc<Session>, ContainerView), ServiceError> {
+    if password.is_empty() {
+        return Err(ServiceError::InvalidInput("请输入容器密码"));
     }
+    let path = PathBuf::from(path);
+    if !path.is_dir() {
+        return Err(ServiceError::InvalidInput("请选择有效的容器目录"));
+    }
+    let path = std::fs::canonicalize(path).map_err(|source| ServiceError::Io {
+        operation: "无法访问容器目录",
+        source,
+    })?;
+    let id = super::register::verify_and_register(&path, &password)?;
+    let space_lock = crate::session::space_lock_for_container(&id)?;
+    let metadata = VeilManager::for_veil(path.clone(), id).read_meta(&password)?;
+    let view = container_view(&path, &metadata);
+    let key = database_key(&path, &password, &metadata.veil_id)?;
+    let snapshot = Session::unlocked(path, metadata, key, space_lock);
+    Ok((snapshot, view))
+}
+
+/// SQLCipher 4 使用数据库头的 16 字节盐。按 core::database 的参数派生，
+/// 再以原始密钥重开并核验容器身份，避免会话长期保存用户口令。
+pub(super) fn database_key(
+    path: &std::path::Path,
+    password: &str,
+    id: &str,
+) -> Result<Zeroizing<String>, ServiceError> {
+    use crate::storage::container::ContainerDb;
+    let db = ContainerDb::open(path, password, Some(id))?;
+    let raw = veil_core::database::session_key(&db.conn, password)?;
+    drop(db);
+    veil_core::database::invalidate_credential(
+        &path.join(veil_core::database::CONTAINER_DB),
+        password,
+    );
+    ContainerDb::open(path, &raw, Some(id))?;
+    Ok(raw)
 }

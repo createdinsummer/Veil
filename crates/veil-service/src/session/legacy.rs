@@ -5,11 +5,11 @@ use crate::{container, file, link, package, settings, space, transfer, veil_ops:
 use std::path::{Path, PathBuf};
 use veil_protocol::Direction;
 
-/// 容器会话请求协议；密码不应公开记录，成功解锁后会由内存会话持有。
+/// 容器会话请求协议；密码不应公开记录，成功解锁后会话持有派生密钥。
 ///
 /// 这是既有 Rust 调用方的兼容请求协议：每个变体对应一个业务动作，参数即业务入参。
 /// 带 password 的请求在 execute 入口会把密码登记为敏感信息（日志脱敏），
-/// 创建/打开成功时密码复制到会话内存，后台任务还可持快照；不写入明文本机应用库。
+/// 创建/打开成功时会话只保留派生密钥，后台任务还可持快照；不写入明文本机应用库。
 #[derive(strum::IntoStaticStr)]
 pub enum ServiceRequest<'a> {
     /// 查询某执行身份（进程/线程/任务）的存活状态；用于锁回收时确认持有者是否结束。
@@ -39,7 +39,7 @@ pub enum ServiceRequest<'a> {
     },
     /// 刷新当前会话容器的展示视图（重新读取文件列表），不改变会话状态。
     RefreshContainer,
-    /// 锁定主会话并释放其持有的密码包装/生命周期锁；在途任务快照可能仍持密码，之后新请求需重新打开。
+    /// 锁定主会话并释放其持有的密钥/生命周期锁；在途任务快照可能仍持密钥，之后新请求需重新打开。
     LockContainer,
     /// 列出本机全部空间及其中容器（设置页/首页数据源）。
     ListSpaces,
@@ -545,7 +545,7 @@ impl VeilService {
                 veil_id,
                 operation,
             } => S::Operation(self.run("OperateContainer", || {
-                let _locks = Self::space_lock_for_container(veil_id)?;
+                let _locks = crate::session::space_lock_for_container(veil_id)?;
                 Ok(crate::operations::execute(
                     &VeilManager::for_veil(directory.into(), veil_id),
                     operation,
@@ -555,7 +555,7 @@ impl VeilService {
                 container,
                 operation,
             } => S::Operation(self.run("OperatePrepared", || {
-                let _locks = Self::space_lock_for_container(container.id())?;
+                let _locks = crate::session::space_lock_for_container(container.id())?;
                 Ok(crate::operations::execute(&container.manager(), operation)?)
             })?),
             R::PrepareContainer { selector } => {

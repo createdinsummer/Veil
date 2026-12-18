@@ -11,6 +11,8 @@ rust-version = "1.89" # 标准库文件锁接口所需的最低 Rust 版本
 fault-injection = []
 
 [dependencies]
+# 复用 SQLCipher 已链接的 OpenSSL 派生会话密钥。
+openssl-sys = "0.9"
 # 数据库连接复用池，减少重复打开连接的成本。
 r2d2 = "0.8.10"
 # SQLite/SQLCipher 绑定；精确版本搭配内置 SQLCipher、随附 OpenSSL 和备份接口，构建可能需要本机 C 工具链。

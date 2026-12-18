@@ -14,20 +14,13 @@ pub fn execute(
 ) -> Result<Option<ConflictBatch>, ServiceError> {
     match direction {
         Direction::Import => service.run("PollSessionImportConflicts", || {
-            let control = service
-                .imports
-                .lock()
-                .map_err(|_| ServiceError::StateUnavailable)?
-                .clone();
-            Ok(control.and_then(|control| control.poll(service.progress.snapshot().total_files)))
+            let control = service.tasks.imports.current()?;
+            Ok(control
+                .and_then(|control| control.poll(service.tasks.progress.snapshot().total_files)))
         }),
         Direction::Export => service.run("PollSessionExportConflicts", || {
-            let control = service
-                .exports
-                .lock()
-                .map_err(|_| ServiceError::StateUnavailable)?
-                .clone();
-            Ok(control.and_then(|c| c.poll(service.progress.snapshot().total_files)))
+            let control = service.tasks.exports.current()?;
+            Ok(control.and_then(|c| c.poll(service.tasks.progress.snapshot().total_files)))
         }),
     }
 }

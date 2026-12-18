@@ -18,15 +18,19 @@ use veil_core::{database::CONTAINER_DB, veil_package::VeilPackageWriter};
 pub fn execute(service: &VeilService, destination: String) -> Result<(), ServiceError> {
     service.trace("ExportSessionPackage", true, || {
         service.transfer(Operation::ExportPackage, || {
-            let session = service.session_snapshot()?;
-            let manager = VeilManager::for_veil(session.path.clone(), session.veil_id.clone());
-            crate::package::VeilPacker::new(destination)
-                .without_overwrite()
-                .pack_container(&manager, session.password.as_str())?;
-
-            Ok(())
+            service.with_session(|session| pack_session(session, destination))
         })
     })
+}
+
+fn pack_session(
+    session: &crate::session::Session,
+    destination: String,
+) -> Result<(), ServiceError> {
+    crate::package::VeilPacker::new(destination)
+        .without_overwrite()
+        .pack_container(session.manager(), &session.keys.database)?;
+    Ok(())
 }
 
 use crate::session::{Plan, invalid_plan};
@@ -68,7 +72,7 @@ pub(crate) fn commit_plan(
 ) -> std::result::Result<PackResult, ServiceError> {
     service.run("CommitContainerPack", || {
         veil_core::logging::remember_sensitive(password);
-        let _locks = VeilService::space_lock_for_container(plan.container_id())?;
+        let _locks = crate::session::space_lock_for_container(plan.container_id())?;
         commit_pack(plan, password)
     })
 }

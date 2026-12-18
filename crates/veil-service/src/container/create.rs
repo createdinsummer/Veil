@@ -26,14 +26,19 @@ pub fn execute(
 ) -> std::result::Result<ContainerView, ServiceError> {
     service.run("CreateInSpace", || {
         veil_core::logging::remember_sensitive(&password);
-        let _space_lock = VeilService::space_lock_for_selector(&space)?;
-        let password = Zeroizing::new(password);
-        let created = create_container(&space, &name, password.as_str())?;
-        service.open(
-            created.directory.to_string_lossy().into_owned(),
-            password.to_string(),
-        )
+        service.install(|| in_space(space, name, password))
     })
+}
+
+pub(crate) fn in_space(
+    space: String,
+    name: String,
+    password: String,
+) -> Result<(std::sync::Arc<Session>, ContainerView), ServiceError> {
+    let _space_lock = crate::session::space_lock_for_selector(&space)?;
+    let password = Zeroizing::new(password);
+    let created = create_container(&space, &name, &password)?;
+    super::open::unlock(created.directory.to_string_lossy().into_owned(), password)
 }
 
 /// 旧 Rust 入口按父目录创建并发布新会话，失败可能留下目录。
@@ -45,7 +50,7 @@ pub(crate) fn in_parent(
 ) -> std::result::Result<ContainerView, ServiceError> {
     service.run("CreateContainer", || {
         veil_core::logging::remember_sensitive(&password);
-        service.create(parent, name, password)
+        service.install(|| create(parent, name, password))
     })
 }
 
@@ -362,86 +367,56 @@ pub(crate) fn commit_create_with_initializer(
     })
 }
 
-impl VeilService {
-    /// 在现有父目录下创建新身份容器、登记到空间并切换主会话。
-    /// 入参：parent（String）为已存在目录；name（String）trim后须1至100字符；password（String）为非空密码，转入Zeroizing并在成功时留存Session。
-    /// 返回值：成功返回新容器ContainerView。
-    /// 异常：参数无效、父目录解析/目录创建、容器初始化/登记/生命周期或状态锁失败返回ServiceError；初始化错误带残留path。
-    /// 注意事项：持串行和会话Mutex完成磁盘/数据库流程，其他会话访问可能等待。目录创建后不自动清理所有失败；路径快照、生命周期句柄、Session分步更新，状态锁失败可部分完成，不保证原会话绝无变化。
-    fn create(
-        &self,
-        parent: String,
-        name: String,
-        password: String,
-    ) -> Result<ContainerView, ServiceError> {
-        let _session_change = self
-            .serial
-            .lock()
-            .map_err(|_| ServiceError::StateUnavailable)?;
-        let password = Zeroizing::new(password);
-        let name = name.trim();
-        if name.is_empty() || name.chars().count() > 100 {
-            return Err(ServiceError::InvalidInput(
-                "请输入 1 至 100 个字符的容器名称",
-            ));
-        }
-        if password.is_empty() {
-            return Err(ServiceError::InvalidInput("密码不能为空"));
-        }
-        let parent = PathBuf::from(parent);
-        if !parent.is_dir() {
-            return Err(ServiceError::InvalidInput("请选择存在的存储位置"));
-        }
-        let parent = std::fs::canonicalize(parent).map_err(|source| ServiceError::Io {
-            operation: "无法访问保存位置",
-            source,
-        })?;
-        let id = generate_veil_id();
-        let _container_lock =
-            crate::storage::app::AppStore::global()?.acquire_container_shared_lock(&id)?;
-        let path = parent.join(&id);
-        let mut session = self
-            .session
-            .lock()
-            .map_err(|_| ServiceError::StateUnavailable)?;
-        std::fs::create_dir(&path).map_err(|source| ServiceError::Io {
-            operation: "无法创建容器目录",
-            source,
-        })?;
-        let manager = VeilManager::for_veil(path.clone(), id.clone());
-        let metadata = manager
-            .init_veil_with_id(&id, name, password.as_str())
-            .map_err(|source| ServiceError::CreateFailed {
-                path: path.clone(),
-                source,
-            })?;
-        crate::config::AppConfig::load()?.register_directory(
-            &path,
-            &metadata.veil_id,
-            &metadata.veil_name,
-            &metadata.created_at,
-        )?;
-        let container_locks = Self::space_lock_for_container(&metadata.veil_id)?;
-        let view = container_view(&path, &metadata);
-        *self
-            .directory
-            .write()
-            .map_err(|_| ServiceError::StateUnavailable)? = Some(path.clone());
-        if let Some(previous) = session.as_ref() {
-            veil_core::database::invalidate(&previous.path.join(veil_core::database::CONTAINER_DB));
-        }
-        *self
-            .lifecycle_locks
-            .lock()
-            .map_err(|_| ServiceError::StateUnavailable)? = container_locks;
-        *session = Some(Session {
-            path,
-            veil_id: id,
-            password,
-        });
-        self.garbage.schedule();
-        Ok(view)
+/// 在指定父目录创建容器并构造解锁结果。
+fn create(
+    parent: String,
+    name: String,
+    password: String,
+) -> Result<(std::sync::Arc<Session>, ContainerView), ServiceError> {
+    let password = Zeroizing::new(password);
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(ServiceError::InvalidInput(
+            "请输入 1 至 100 个字符的容器名称",
+        ));
     }
+    if password.is_empty() {
+        return Err(ServiceError::InvalidInput("密码不能为空"));
+    }
+    let parent = PathBuf::from(parent);
+    if !parent.is_dir() {
+        return Err(ServiceError::InvalidInput("请选择存在的存储位置"));
+    }
+    let parent = std::fs::canonicalize(parent).map_err(|source| ServiceError::Io {
+        operation: "无法访问保存位置",
+        source,
+    })?;
+    let id = generate_veil_id();
+    let _container_lock =
+        crate::storage::app::AppStore::global()?.acquire_container_shared_lock(&id)?;
+    let path = parent.join(&id);
+    std::fs::create_dir(&path).map_err(|source| ServiceError::Io {
+        operation: "无法创建容器目录",
+        source,
+    })?;
+    let manager = VeilManager::for_veil(path.clone(), id.clone());
+    let metadata = manager
+        .init_veil_with_id(&id, name, password.as_str())
+        .map_err(|source| ServiceError::CreateFailed {
+            path: path.clone(),
+            source,
+        })?;
+    crate::config::AppConfig::load()?.register_directory(
+        &path,
+        &metadata.veil_id,
+        &metadata.veil_name,
+        &metadata.created_at,
+    )?;
+    let container_locks = crate::session::space_lock_for_container(&metadata.veil_id)?;
+    let view = container_view(&path, &metadata);
+    let key = super::open::database_key(&path, &password, &metadata.veil_id)?;
+    let snapshot = Session::unlocked(path, metadata, key, container_locks);
+    Ok((snapshot, view))
 }
 
 #[cfg(test)]

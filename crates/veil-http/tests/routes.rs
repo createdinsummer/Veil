@@ -284,6 +284,69 @@ fn routed_workflow() {
         CONTAINER_CREATE,
         json!({"space":id,"name":"route","password":"secret"}),
     );
+    let one = data(
+        &server,
+        SESSION_CREATE,
+        json!({"space":id,"name":"pooled","password":"secret"}),
+    );
+    let two = data(
+        &server,
+        SESSION_OPEN,
+        json!({"path":one["container"]["path"],"password":"secret"}),
+    );
+    let independent = data(
+        &server,
+        SESSION_CREATE,
+        json!({"space":id,"name":"independent","password":"secret"}),
+    );
+    let c = independent["token"].as_str().unwrap();
+    let a = one["token"].as_str().unwrap();
+    let b = two["token"].as_str().unwrap();
+    assert!(a != b);
+    let scoped = |token: &str, path: &str| {
+        send(
+            &server,
+            &format!("POST {path}"),
+            &format!("{}{SESSION_HEADER}: {token}\r\n", headers(&server)),
+            "{}",
+        )
+    };
+    assert_eq!(scoped(a, CONTAINER_REFRESH).1["data"], one["container"]);
+    assert_eq!(scoped(a, CONTAINER_LOCK).0, 200);
+    assert_eq!(scoped(a, CONTAINER_REFRESH).0, 401);
+    assert_eq!(scoped(b, CONTAINER_REFRESH).1["data"], one["container"]);
+    let prepared = data(
+        &server,
+        CONTAINER_RESOLVE_PREPARE,
+        json!({"selector":one["container"]["path"]}),
+    );
+    data(
+        &server,
+        CONTAINER_CHANGE_PASSWORD,
+        json!({"id":prepared["id"],"password":"secret","new":"new-password","full":false}),
+    );
+    assert_eq!(scoped(b, CONTAINER_REFRESH).0, 401);
+    assert_eq!(
+        scoped(c, CONTAINER_REFRESH).1["data"],
+        independent["container"]
+    );
+    assert_eq!(scoped(c, CONTAINER_LOCK).0, 200);
+    let (status, denied) = post(
+        &server,
+        SESSION_OPEN,
+        json!({"path":one["container"]["path"],"password":"secret"}),
+    );
+    assert_ne!(status, 200);
+    assert!(denied["data"]["token"].is_null());
+    let reopened = data(
+        &server,
+        SESSION_OPEN,
+        json!({"path":one["container"]["path"],"password":"new-password"}),
+    );
+    assert_eq!(
+        scoped(reopened["token"].as_str().unwrap(), CONTAINER_LOCK).0,
+        200
+    );
     let source = root.path().join("photo.jpg");
     std::fs::write(&source, vec![0xff; MAX_REQUEST_BYTES + 1]).unwrap();
     let request = json!({"sources":[source],"directory":""});

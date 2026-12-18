@@ -39,56 +39,62 @@ pub fn execute(
     directory: String,
 ) -> Result<ContainerView, ServiceError> {
     service.trace("ImportSessionFiles", true, || {
-        let guard = service.register_import(&sources, &directory)?;
-        service.transfer(Operation::Import, || {
-            service.import_sources(sources, directory, &guard.key.container)
+        service.with_session(|session| {
+            let _guard = register_import(session.path(), &sources, &directory)?;
+            service.transfer(Operation::Import, || {
+                import_sources(&service.tasks.progress, sources, directory, session)
+            })
         })
     })
 }
 
-/// 图形端流式导入只选择目录，不解析终端的目标命名语法。非冲突项可以先提交。
+/// 图形端流式导入：只选择目录，不解析终端的目标命名语法。非冲突项可以先提交。
+///
+/// - `service`: 提供会话、进度与冲突队列的 VeilService。
+/// - `sources`: 宿主机上的本地文件/目录路径列表，由调用方给出。
+/// - `directory`: 容器内目标目录；空串表示容器根。
 pub fn stream(
     service: &VeilService,
     sources: Vec<String>,
     directory: String,
 ) -> Result<ContainerView, ServiceError> {
     service.trace("StreamSessionImport", true, || {
-        let guard = service.register_import(&sources, &directory)?;
-        service.transfer(Operation::Import, || {
-            let expected = guard.key.container.as_path();
-            let session = service.session_snapshot()?;
-
-            let _container_locks = VeilService::space_lock_for_container(&session.veil_id)?;
-            if session.path != expected {
-                return Err(ServiceError::InvalidInput("容器已切换，请重新导入"));
-            }
-            let control = Arc::new(crate::import_pipeline::ImportConflictQueue::default());
-            *service
-                .imports
-                .lock()
-                .map_err(|_| ServiceError::StateUnavailable)? = Some(Arc::clone(&control));
-            let _registration = crate::transfer::driver::Registration(&service.imports);
-            let mut options = crate::storage::locks::default_options();
-            options.cancellation = Some(service.progress.cancellation_flag());
-            let manager =
-                VeilManager::for_veil(session.path, session.veil_id).with_lock_options(options);
-            // 图形端没有单项重命名。管线仅提交已就绪的批次，未决冲突不堵塞其他文件。
-            crate::import_pipeline::run_mapped(
-                &manager,
-                session.password.as_str(),
-                sources,
-                directory,
-                &service.progress,
-                &control,
-                None,
-            )?;
-            // 已提交的文件在视图刷新失败时保留。
-            Ok(container_view(
-                &manager.veil_dir,
-                &manager.read_meta(&session.password)?,
-            ))
+        service.with_session(|session| {
+            let _guard = register_import(session.path(), &sources, &directory)?;
+            service.transfer(Operation::Import, || {
+                service.tasks.imports.run(|queue| {
+                    stream_import(session, &service.tasks.progress, queue, sources, directory)
+                })
+            })
         })
     })
+}
+
+fn stream_import(
+    session: &crate::session::Session,
+    progress: &veil_core::progress::Progress,
+    control: &Arc<ConflictQueue<crate::import_pipeline::Work>>,
+    sources: Vec<String>,
+    directory: String,
+) -> Result<ContainerView, ServiceError> {
+    let mut options = crate::storage::locks::default_options();
+    options.cancellation = Some(progress.cancellation_flag());
+    let manager = session.manager().clone().with_lock_options(options);
+    // 图形端没有单项重命名。管线仅提交已就绪的批次，未决冲突不堵塞其他文件。
+    crate::import_pipeline::run_mapped(
+        &manager,
+        session.keys.database.as_str(),
+        sources,
+        directory,
+        progress,
+        control,
+        None,
+    )?;
+    // 已提交的文件在视图刷新失败时保留。
+    Ok(container_view(
+        &manager.veil_dir,
+        &manager.read_meta(&session.keys.database)?,
+    ))
 }
 
 /// 终端使用可复用句柄和单独的目标表达式。进度和冲突使用当前实例，任务退出时注销。
@@ -107,8 +113,8 @@ pub fn mapped(
             destination,
             password,
             Driver::Network {
-                progress: &service.progress,
-                slot: &service.imports,
+                progress: &service.tasks.progress,
+                slot: &service.tasks.imports,
             },
         )
     })
@@ -301,449 +307,426 @@ impl Drop for ImportGuard {
     }
 }
 
-impl VeilService {
-    /// 在执行前登记本次导入的来源集合与目标，拒绝同进程重复请求。
-    /// 入参：self 提供会话目录快照；sources（&[String]）每项本地来源；directory（&str）为空表示容器根，否则规范化。
-    /// 返回值：ImportGuard，持有本次唯一ImportKey，释放时移除。
-    /// 异常：未解锁为NotOpen；路径解析、目标非法或状态锁中毒返回相应错误；键已存在为DuplicateImport。
-    /// 注意事项：来源只std::path::absolute后排序去重，不canonicalize符号链接，不完全消除“..”；内容变化不改变任务键。容器路径从独立RwLock读，后续必须再核对会话未切换。
-    fn register_import(
-        &self,
-        sources: &[String],
-        directory: &str,
-    ) -> Result<ImportGuard, ServiceError> {
-        // 目标目录规范化（空串保持空串，表示根目录）。
-        let destination = if directory.is_empty() {
-            String::new()
-        } else {
-            crate::veil_ops::normalize_veil_dir(directory)?
-        };
-        // 会话容器目录来自字段 3 的快照（只读锁快速读取）。
-        let container = self
-            .directory
-            .read()
-            .map_err(|_| ServiceError::StateUnavailable)?
-            .clone()
-            .ok_or(ServiceError::NotOpen)?;
-        // 来源逐一转为绝对写法；不解析符号链接，含“..”或别名的同一来源仍可能得到不同键。
-        let mut source_paths = Vec::with_capacity(sources.len());
-        for source in sources {
-            source_paths.push(
-                std::path::absolute(source).map_err(|source| ServiceError::Io {
-                    operation: "无法解析导入来源路径",
-                    source,
-                })?,
-            );
-        }
-        // 排序 + 去重：顺序无关、重复选择不算新任务。
-        source_paths.sort();
-        source_paths.dedup();
-        let key = ImportKey {
-            container,
-            source_paths,
-            destination,
-        };
-        let registry = import_registry();
-        let mut active = registry
-            .lock()
-            .map_err(|_| ServiceError::StateUnavailable)?;
-        // insert 返回 false 说明同键任务已在运行。
-        if !active.insert(key.clone()) {
-            return Err(ServiceError::DuplicateImport);
-        }
-        drop(active);
-        Ok(ImportGuard {
-            active: registry,
-            key,
-        })
+/// 登记本次导入的去重键，拒绝同进程重复请求。
+/// 入参：container（&Path）为当前已解锁容器的目录；sources（&[String]）每项本地来源；directory（&str）为空表示容器根，否则规范化。
+/// 返回值：ImportGuard，持有本次唯一ImportKey，释放时移除。
+/// 异常：路径解析、目标非法或状态锁中毒返回相应错误；键已存在为DuplicateImport。
+/// 注意事项：来源只std::path::absolute后排序去重，不canonicalize符号链接，不完全消除“..”；内容变化不改变任务键。
+fn register_import(
+    container: &Path,
+    sources: &[String],
+    directory: &str,
+) -> Result<ImportGuard, ServiceError> {
+    // 目标目录规范化（空串保持空串，表示根目录）。
+    let destination = if directory.is_empty() {
+        String::new()
+    } else {
+        crate::veil_ops::normalize_veil_dir(directory)?
+    };
+    // 来源逐一转为绝对写法；不解析符号链接，含“..”或别名的同一来源仍可能得到不同键。
+    let mut source_paths = Vec::with_capacity(sources.len());
+    for source in sources {
+        source_paths.push(
+            std::path::absolute(source).map_err(|source| ServiceError::Io {
+                operation: "无法解析导入来源路径",
+                source,
+            })?,
+        );
     }
+    // 排序 + 去重：顺序无关、重复选择不算新任务。
+    source_paths.sort();
+    source_paths.dedup();
+    let key = ImportKey {
+        container: container.to_path_buf(),
+        source_paths,
+        destination,
+    };
+    let registry = import_registry();
+    let mut active = registry
+        .lock()
+        .map_err(|_| ServiceError::StateUnavailable)?;
+    // insert 返回 false 说明同键任务已在运行。
+    if !active.insert(key.clone()) {
+        return Err(ServiceError::DuplicateImport);
+    }
+    drop(active);
+    Ok(ImportGuard {
+        active: registry,
+        key,
+    })
 }
 
-impl VeilService {
-    /// 读取本机批量提交设置后执行普通会话导入。
-    /// 入参：sources（`Vec<String>`）每项本地文件/目录；directory（String）为内部导入根，空为根；expected_container（&Path）为登记时容器目录。
-    /// 返回值：成功返回导入后ContainerView。
-    /// 异常：设置读取、输入/会话/文件/事务/取消或最终视图读取失败返回ServiceError。
-    /// 注意事项：普通导入先收集全部文件，与流式扫描队列入口不同；提交间隔和数量取自应用设置，已提交文件不随后续失败回滚。
-    fn import_sources(
-        &self,
-        sources: Vec<String>,
-        directory: String,
-        expected_container: &Path,
-    ) -> Result<ContainerView, ServiceError> {
-        let settings = crate::storage::app::AppStore::global()?;
-        let commit_interval =
-            std::time::Duration::from_secs(settings.import_commit_interval_seconds()?);
-        let commit_count = settings.import_commit_count()?;
-        self.import_sources_with_interval(
-            sources,
-            directory,
-            expected_container,
-            commit_interval,
-            commit_count,
-        )
-    }
+/// 读取本机批量提交设置后执行普通会话导入。
+/// 入参：sources（`Vec<String>`）每项本地文件/目录；directory（String）为内部导入根，空为根；session 为登记时取得的会话。
+/// 返回值：成功返回导入后ContainerView。
+/// 异常：设置读取、输入/会话/文件/事务/取消或最终视图读取失败返回ServiceError。
+/// 注意事项：普通导入先收集全部文件，与流式扫描队列入口不同；提交间隔和数量取自应用设置，已提交文件不随后续失败回滚。
+fn import_sources(
+    progress: &veil_core::progress::Progress,
+    sources: Vec<String>,
+    directory: String,
+    session: &crate::session::Session,
+) -> Result<ContainerView, ServiceError> {
+    let settings = crate::storage::app::AppStore::global()?;
+    let commit_interval =
+        std::time::Duration::from_secs(settings.import_commit_interval_seconds()?);
+    let commit_count = settings.import_commit_count()?;
+    import_sources_with_interval(
+        progress,
+        sources,
+        directory,
+        session,
+        commit_interval,
+        commit_count,
+    )
+}
 
-    /// 收集全部来源后并行准备密文，由调用线程按数量/时间分批提交。
-    /// 入参：sources 非空来源路径列表；directory 为内部目标目录，空为根；expected_container 为必须匹配的Session目录快照；commit_interval（Duration）为本批首项后等待阈值；commit_count（usize）须大于0，为本地待提交队列项数量阈值。
-    /// 返回值：处理收敛且最后元数据读取成功返回ContainerView；同名内容相同的文件可自动跳过。
-    /// 异常：输入/重复或互相包含目标、会话变化/锁/密码/文件/事务错误返回ServiceError；取消及文件失败携带完成/跳过数；子线程panic传播。
-    /// 注意事项：不提供交互覆盖队列；文件清单全量驻内存，完成通道容量8，阈值触发还受调度/数据库影响。commit_count=0未在此验证，调用方须保证有效以免无法推进；已提交批次保留，取消仅在cancel_requested且未全完成时报告。
-    fn import_sources_with_interval(
-        &self,
-        sources: Vec<String>,
-        directory: String,
-        expected_container: &Path,
-        commit_interval: std::time::Duration,
-        commit_count: usize,
-    ) -> Result<ContainerView, ServiceError> {
-        if sources.is_empty() {
-            return Err(ServiceError::InvalidInput("请选择文件或文件夹"));
-        }
-        let directory = if directory.is_empty() {
-            String::new()
-        } else {
-            crate::veil_ops::normalize_veil_dir(&directory)?
-        };
-        let session = self
-            .session
-            .lock()
-            .map_err(|_| ServiceError::StateUnavailable)?
-            .clone()
-            .ok_or(ServiceError::NotOpen)?;
-        let _container_locks = Self::space_lock_for_container(&session.veil_id)?;
-        if session.path != expected_container {
-            return Err(ServiceError::InvalidInput("容器已切换，请重新导入"));
-        }
-        let manager = VeilManager::for_veil(session.path.clone(), session.veil_id.clone());
-        // 全量待导入规格：每项一个本地文件及内部目标；收集完成后按索引分配给工作线程。
-        let mut files = Vec::new();
-        // 每个来源目录在容器里的映射根；批量持共享写租约，文件来源不增加目录范围。
-        let mut directory_paths = Vec::new();
-        // 本次所有文件目标逻辑路径集合，用于拒绝同名映射和文件/后代路径冲突。
-        let mut targets = std::collections::HashSet::new();
-        for source in sources {
-            if veil_core::progress::check_cancelled().is_err() {
-                return Err(ServiceError::ImportCancelled {
-                    completed: 0,
-                    skipped: 0,
-                });
-            }
-            let path = Path::new(&source);
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or(ServiceError::InvalidInput("文件名称无效"))?;
-            let is_directory = path.is_dir();
-            let destination = if is_directory {
-                if directory.is_empty() {
-                    name.to_owned()
-                } else {
-                    format!("{directory}/{name}")
-                }
-            } else if directory.is_empty() {
-                String::new()
-            } else {
-                format!("{directory}/")
-            };
-            if is_directory {
-                directory_paths.push(destination.clone());
-            }
-            let collected = crate::import::collect_add_specs(
-                path,
-                if destination.is_empty() {
-                    None
-                } else {
-                    Some(&destination)
-                },
-            )
-            .map_err(|error| match error {
-                crate::import::ImportError::Cancelled => ServiceError::ImportCancelled {
-                    completed: 0,
-                    skipped: 0,
-                },
-                other => ServiceError::Import(other),
-            })?;
-            for spec in collected {
-                if !targets.insert(spec.target.clone()) {
-                    return Err(ServiceError::InvalidInput("选择的文件包含相同目标路径"));
-                }
-                files.push(spec.without_overwrite());
-            }
-        }
-        if files.is_empty() {
-            return Err(ServiceError::InvalidInput("选择的文件夹没有可添加的文件"));
-        }
-        // 明文总字节估计；任一来源metadata不可得或累加溢出即改None，文件处理时仍会再次读取来源。
-        let mut total = Some(0u64);
-        for file in &files {
-            if veil_core::progress::check_cancelled().is_err() {
-                return Err(ServiceError::ImportCancelled {
-                    completed: 0,
-                    skipped: 0,
-                });
-            }
-            total = total.and_then(|total| total.checked_add(file.source.metadata().ok()?.len()));
-        }
-        for target in &targets {
-            if veil_core::progress::check_cancelled().is_err() {
-                return Err(ServiceError::ImportCancelled {
-                    completed: 0,
-                    skipped: 0,
-                });
-            }
-            for (index, _) in target.match_indices('/') {
-                if targets.contains(&target[..index]) {
-                    return Err(ServiceError::InvalidInput("选择的文件包含冲突的目标路径"));
-                }
-            }
-        }
-        directory_paths.sort();
-        directory_paths.dedup();
-        let (directory_guard, locked_directories) = if directory_paths.is_empty() {
-            (None, Vec::new())
-        } else {
-            match manager.lock_import_directories(
-                &directory_paths,
-                session.password.as_str(),
-                self.progress.cancellation_flag(),
-            ) {
-                Ok((guard, directories)) => (Some(Arc::new(guard)), directories),
-                Err(_) if veil_core::progress::check_cancelled().is_err() => {
-                    return Err(ServiceError::ImportCancelled {
-                        completed: 0,
-                        skipped: 0,
-                    });
-                }
-                Err(error) => return Err(error.into()),
-            }
-        };
-        veil_core::progress::start(total);
-        veil_core::progress::set_file_count(files.len());
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let worker_count = veil_core::progress::worker_count(files.len());
-        veil_core::progress::set_parallel_workers(worker_count);
-        // 下一个待领取files索引；fetch_add确保同一请求只由一个工作线程领取。
-        let next = AtomicUsize::new(0);
-        let stopped = AtomicBool::new(false);
-        let failure = Mutex::new(None);
-        let transaction_gate = Mutex::new(());
-        let owner = crate::execution::ExecutionService::global()
-            .map_err(|source| ServiceError::Io {
-                operation: "无法初始化导入执行上下文",
-                source,
-            })?
-            .runtime()
-            .current_context()
-            .owner()
-            .clone();
-        /// 后台工作线程的退出守卫：负责减少运行数，并在 panic 时通知任务停止。
-        struct WorkerEnd<'a> {
-            /// 当前并行任务仍在运行的工作线程数量。
-            remaining: Arc<AtomicUsize>,
-            /// 共享停止标记；线程异常退出时置为 true。
-            stopped: &'a AtomicBool,
-        }
-        impl Drop for WorkerEnd<'_> {
-            /// 在普通导入工作线程退出时减少运行数，panic时同时通知管线停止。
-            /// 入参：self（&mut WorkerEnd）含共享remaining原子计数和stopped引用。
-            /// 返回值：无，每个工作线程退出一次就将remaining减1。
-            /// 异常：不捕获原panic，不返回错误。
-            /// 注意事项：Release写入与主线程Acquire读取配合；计数为0只表示加密工作线程结束，待提交队列可能尚未清空。
-            fn drop(&mut self) {
-                if std::thread::panicking() {
-                    self.stopped.store(true, Ordering::Release);
-                }
-                self.remaining.fetch_sub(1, Ordering::Release);
-            }
-        }
-        let logging_context = veil_core::logging::capture_context();
-        std::thread::scope(|scope| {
-            let logging_context = &logging_context;
-            // 队列及待提交批次均限制数量，避免长间隔导入时无限累积租约。
-            const QUEUE_LIMIT: usize = 8;
-            let (sender, receiver) = veil_core::queue::BoundedQueue::new(QUEUE_LIMIT).split();
-            let remaining_workers = Arc::new(AtomicUsize::new(worker_count));
-            let directories = Arc::new(crate::directory_cache::DirectoryCache::default());
-            for _ in 0..worker_count {
-                let progress = self.progress.clone();
-                let manager = &manager;
-                let files = &files;
-                let next = &next;
-                let stopped = &stopped;
-                let failure = &failure;
-                let transaction_gate = &transaction_gate;
-                let password = session.password.as_str();
-                let directory_guard = directory_guard.as_ref();
-                let locked_directories = &locked_directories;
-                let remaining_workers = Arc::clone(&remaining_workers);
-                let context = crate::veil_ops::ImportBatchContext {
-                    directories: directories.clone(),
-                    sender: sender.clone(),
-                    directory_guard: directory_guard.cloned(),
-                    owner: owner.clone(),
-                };
-                scope.spawn(move || {
-                    let _logging = logging_context.attach();
-                    let _end = WorkerEnd {
-                        remaining: remaining_workers,
-                        stopped,
-                    };
-                    let _attachment = progress.attach();
-                    loop {
-                        if stopped.load(Ordering::Acquire)
-                            || veil_core::progress::check_cancelled().is_err()
-                        {
-                            break;
-                        }
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(file) = files.get(index) else { break };
-                        veil_core::progress::begin_file(&file.target);
-                        let directory = locked_directories
-                            .iter()
-                            .filter(|directory| directory.covers(&file.target))
-                            .max_by_key(|directory| directory.path_len());
-                        let scoped_guard = directory_guard.map(Arc::as_ref).zip(directory);
-                        match import_one_file(
-                            manager,
-                            file,
-                            password,
-                            scoped_guard,
-                            transaction_gate,
-                            &context,
-                        ) {
-                            Ok(true) => veil_core::progress::file_done(true),
-                            Ok(false) => {}
-                            Err(veil_core::error::VeilError::Cancelled) => {
-                                stopped.store(true, Ordering::Release);
-                                break;
-                            }
-                            Err(error) => {
-                                stopped.store(true, Ordering::Release);
-                                let mut failure = failure.lock().unwrap_or_else(|e| e.into_inner());
-                                if failure.is_none() {
-                                    *failure = Some((file.target.clone(), error));
-                                }
-                                break;
-                            }
-                        }
-                    }
-                });
-            }
-            drop(sender);
-            // 当前尚未提交的QueuedImport集合；此普通流程每个队列项由import_one_file准备一份文件。
-            let mut pending = Vec::new();
-            // 第一项进入当前pending时设置截止时刻；后续新项不延后它，提交/取消后重置。
-            let mut deadline = None;
-            loop {
-                let remaining = deadline
-                    .map(|at: std::time::Instant| {
-                        at.saturating_duration_since(std::time::Instant::now())
-                    })
-                    .unwrap_or(std::time::Duration::from_millis(20));
-                let wait = remaining.min(std::time::Duration::from_millis(20));
-                let mut disconnected = false;
-                if pending.len() < commit_count {
-                    match receiver.recv_batch_timeout(commit_count - pending.len(), wait) {
-                        Ok(items) => {
-                            if pending.is_empty() {
-                                deadline = Some(std::time::Instant::now() + commit_interval);
-                            }
-                            pending.extend(items);
-                        }
-                        Err(veil_core::queue::RecvError::Closed) => disconnected = true,
-                        Err(
-                            veil_core::queue::RecvError::Timeout
-                            | veil_core::queue::RecvError::Empty,
-                        ) => {}
-                        Err(veil_core::queue::RecvError::Cancelled) => disconnected = true,
-                    }
-                } else if !wait.is_zero() {
-                    std::thread::sleep(wait);
-                }
-                if !pending.is_empty() {
-                    if remaining_workers.load(Ordering::Acquire) == 0 {
-                        if let Ok(items) = receiver.try_recv_batch(commit_count - pending.len()) {
-                            pending.extend(items);
-                        }
-                    }
-                    let stop = stopped.load(Ordering::Acquire)
-                        || veil_core::progress::check_cancelled().is_err();
-                    if stop
-                        || disconnected
-                        || pending.len() >= commit_count
-                        || remaining_workers.load(Ordering::Acquire) == 0
-                        || deadline.is_some_and(|at| std::time::Instant::now() >= at)
-                    {
-                        // 数量/时间/断连/线程结束/停止任一条件达到，取走整批处理；队列中的其他项留待下一轮。
-                        let batch = std::mem::take(&mut pending);
-                        deadline = None;
-                        if stop {
-                            VeilManager::cancel_import_batch(batch);
-                        } else {
-                            let first_target = batch[0].target().to_owned();
-                            let _gate = transaction_gate
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner());
-                            if let Err(error) = manager.commit_import_batch(
-                                batch,
-                                session.password.as_str(),
-                                &stopped,
-                            ) {
-                                stopped.store(true, Ordering::Release);
-                                if !matches!(error, veil_core::error::VeilError::Cancelled) {
-                                    let name = match &error {
-                                        veil_core::error::VeilError::ImportBatchFailed {
-                                            file,
-                                            ..
-                                        } => file.clone(),
-                                        _ => first_target,
-                                    };
-                                    let mut failure =
-                                        failure.lock().unwrap_or_else(|error| error.into_inner());
-                                    if failure.is_none() {
-                                        *failure = Some((name, error));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if disconnected {
-                    break;
-                }
-            }
-        });
-        if let Some(guard) = directory_guard.as_ref() {
-            if let Ok(credentials) = guard.credentials() {
-                for credential in credentials {
-                    let _ = std::fs::remove_dir(
-                        manager.veil_dir.join(".staging").join(credential.lock_id),
-                    );
-                }
-            }
-        }
-        let progress = self.progress.snapshot();
-        let completed = progress.completed_files;
-        let skipped = progress.skipped_files;
-        if let Some((name, source)) = failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            drop(directory_guard);
-            return Err(ServiceError::ImportFileFailed {
-                name,
-                completed,
-                skipped,
-                source,
+/// 收集全部来源后并行准备密文，由调用线程按数量/时间分批提交。
+/// 入参：sources 非空来源路径列表；directory 为内部目标目录，空为根；session 为登记时取得的会话；commit_interval（Duration）为本批首项后等待阈值；commit_count（usize）须大于0，为本地待提交队列项数量阈值。
+/// 返回值：处理收敛且最后元数据读取成功返回ContainerView；同名内容相同的文件可自动跳过。
+/// 异常：输入/重复或互相包含目标、会话变化/锁/密码/文件/事务错误返回ServiceError；取消及文件失败携带完成/跳过数；子线程panic传播。
+/// 注意事项：不提供交互覆盖队列；文件清单全量驻内存，完成通道容量8，阈值触发还受调度/数据库影响。commit_count=0未在此验证，调用方须保证有效以免无法推进；已提交批次保留，取消仅在cancel_requested且未全完成时报告。
+fn import_sources_with_interval(
+    progress: &veil_core::progress::Progress,
+    sources: Vec<String>,
+    directory: String,
+    session: &crate::session::Session,
+    commit_interval: std::time::Duration,
+    commit_count: usize,
+) -> Result<ContainerView, ServiceError> {
+    if sources.is_empty() {
+        return Err(ServiceError::InvalidInput("请选择文件或文件夹"));
+    }
+    let directory = if directory.is_empty() {
+        String::new()
+    } else {
+        crate::veil_ops::normalize_veil_dir(&directory)?
+    };
+
+    let manager = session.manager();
+    // 全量待导入规格：每项一个本地文件及内部目标；收集完成后按索引分配给工作线程。
+    let mut files = Vec::new();
+    // 每个来源目录在容器里的映射根；批量持共享写租约，文件来源不增加目录范围。
+    let mut directory_paths = Vec::new();
+    // 本次所有文件目标逻辑路径集合，用于拒绝同名映射和文件/后代路径冲突。
+    let mut targets = std::collections::HashSet::new();
+    for source in sources {
+        if veil_core::progress::check_cancelled().is_err() {
+            return Err(ServiceError::ImportCancelled {
+                completed: 0,
+                skipped: 0,
             });
         }
-        if progress.cancel_requested && completed < files.len() as u64 {
-            return Err(ServiceError::ImportCancelled { completed, skipped });
+        let path = Path::new(&source);
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(ServiceError::InvalidInput("文件名称无效"))?;
+        let is_directory = path.is_dir();
+        let destination = if is_directory {
+            if directory.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{directory}/{name}")
+            }
+        } else if directory.is_empty() {
+            String::new()
+        } else {
+            format!("{directory}/")
+        };
+        if is_directory {
+            directory_paths.push(destination.clone());
         }
-        veil_core::progress::finalizing();
-        Ok(container_view(
-            &session.path,
-            &manager.read_meta(session.password.as_str())?,
-        ))
+        let collected = crate::import::collect_add_specs(
+            path,
+            if destination.is_empty() {
+                None
+            } else {
+                Some(&destination)
+            },
+        )
+        .map_err(|error| match error {
+            crate::import::ImportError::Cancelled => ServiceError::ImportCancelled {
+                completed: 0,
+                skipped: 0,
+            },
+            other => ServiceError::Import(other),
+        })?;
+        for spec in collected {
+            if !targets.insert(spec.target.clone()) {
+                return Err(ServiceError::InvalidInput("选择的文件包含相同目标路径"));
+            }
+            files.push(spec.without_overwrite());
+        }
     }
+    if files.is_empty() {
+        return Err(ServiceError::InvalidInput("选择的文件夹没有可添加的文件"));
+    }
+    // 明文总字节估计；任一来源metadata不可得或累加溢出即改None，文件处理时仍会再次读取来源。
+    let mut total = Some(0u64);
+    for file in &files {
+        if veil_core::progress::check_cancelled().is_err() {
+            return Err(ServiceError::ImportCancelled {
+                completed: 0,
+                skipped: 0,
+            });
+        }
+        total = total.and_then(|total| total.checked_add(file.source.metadata().ok()?.len()));
+    }
+    for target in &targets {
+        if veil_core::progress::check_cancelled().is_err() {
+            return Err(ServiceError::ImportCancelled {
+                completed: 0,
+                skipped: 0,
+            });
+        }
+        for (index, _) in target.match_indices('/') {
+            if targets.contains(&target[..index]) {
+                return Err(ServiceError::InvalidInput("选择的文件包含冲突的目标路径"));
+            }
+        }
+    }
+    directory_paths.sort();
+    directory_paths.dedup();
+    let (directory_guard, locked_directories) = if directory_paths.is_empty() {
+        (None, Vec::new())
+    } else {
+        match manager.lock_import_directories(
+            &directory_paths,
+            session.keys.database.as_str(),
+            progress.cancellation_flag(),
+        ) {
+            Ok((guard, directories)) => (Some(Arc::new(guard)), directories),
+            Err(_) if veil_core::progress::check_cancelled().is_err() => {
+                return Err(ServiceError::ImportCancelled {
+                    completed: 0,
+                    skipped: 0,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    veil_core::progress::start(total);
+    veil_core::progress::set_file_count(files.len());
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let worker_count = veil_core::progress::worker_count(files.len());
+    veil_core::progress::set_parallel_workers(worker_count);
+    // 下一个待领取files索引；fetch_add确保同一请求只由一个工作线程领取。
+    let next = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
+    let failure = Mutex::new(None);
+    let transaction_gate = Mutex::new(());
+    let owner = crate::execution::ExecutionService::global()
+        .map_err(|source| ServiceError::Io {
+            operation: "无法初始化导入执行上下文",
+            source,
+        })?
+        .runtime()
+        .current_context()
+        .owner()
+        .clone();
+    /// 后台工作线程的退出守卫：负责减少运行数，并在 panic 时通知任务停止。
+    struct WorkerEnd<'a> {
+        /// 当前并行任务仍在运行的工作线程数量。
+        remaining: Arc<AtomicUsize>,
+        /// 共享停止标记；线程异常退出时置为 true。
+        stopped: &'a AtomicBool,
+    }
+    impl Drop for WorkerEnd<'_> {
+        /// 在普通导入工作线程退出时减少运行数，panic时同时通知管线停止。
+        /// 入参：self（&mut WorkerEnd）含共享remaining原子计数和stopped引用。
+        /// 返回值：无，每个工作线程退出一次就将remaining减1。
+        /// 异常：不捕获原panic，不返回错误。
+        /// 注意事项：Release写入与主线程Acquire读取配合；计数为0只表示加密工作线程结束，待提交队列可能尚未清空。
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.stopped.store(true, Ordering::Release);
+            }
+            self.remaining.fetch_sub(1, Ordering::Release);
+        }
+    }
+    let logging_context = veil_core::logging::capture_context();
+    std::thread::scope(|scope| {
+        let logging_context = &logging_context;
+        // 队列及待提交批次均限制数量，避免长间隔导入时无限累积租约。
+        const QUEUE_LIMIT: usize = 8;
+        let (sender, receiver) = veil_core::queue::BoundedQueue::new(QUEUE_LIMIT).split();
+        let remaining_workers = Arc::new(AtomicUsize::new(worker_count));
+        let directories = Arc::new(crate::directory_cache::DirectoryCache::default());
+        for _ in 0..worker_count {
+            let progress = progress.clone();
+            let files = &files;
+            let next = &next;
+            let stopped = &stopped;
+            let failure = &failure;
+            let transaction_gate = &transaction_gate;
+            let password = session.keys.database.as_str();
+            let directory_guard = directory_guard.as_ref();
+            let locked_directories = &locked_directories;
+            let remaining_workers = Arc::clone(&remaining_workers);
+            let context = crate::veil_ops::ImportBatchContext {
+                directories: directories.clone(),
+                sender: sender.clone(),
+                directory_guard: directory_guard.cloned(),
+                owner: owner.clone(),
+            };
+            scope.spawn(move || {
+                let _logging = logging_context.attach();
+                let _end = WorkerEnd {
+                    remaining: remaining_workers,
+                    stopped,
+                };
+                let _attachment = progress.attach();
+                loop {
+                    if stopped.load(Ordering::Acquire)
+                        || veil_core::progress::check_cancelled().is_err()
+                    {
+                        break;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(file) = files.get(index) else { break };
+                    veil_core::progress::begin_file(&file.target);
+                    let directory = locked_directories
+                        .iter()
+                        .filter(|directory| directory.covers(&file.target))
+                        .max_by_key(|directory| directory.path_len());
+                    let scoped_guard = directory_guard.map(Arc::as_ref).zip(directory);
+                    match import_one_file(
+                        manager,
+                        file,
+                        password,
+                        scoped_guard,
+                        transaction_gate,
+                        &context,
+                    ) {
+                        Ok(true) => veil_core::progress::file_done(true),
+                        Ok(false) => {}
+                        Err(veil_core::error::VeilError::Cancelled) => {
+                            stopped.store(true, Ordering::Release);
+                            break;
+                        }
+                        Err(error) => {
+                            stopped.store(true, Ordering::Release);
+                            let mut failure = failure.lock().unwrap_or_else(|e| e.into_inner());
+                            if failure.is_none() {
+                                *failure = Some((file.target.clone(), error));
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        drop(sender);
+        // 当前尚未提交的QueuedImport集合；此普通流程每个队列项由import_one_file准备一份文件。
+        let mut pending = Vec::new();
+        // 第一项进入当前pending时设置截止时刻；后续新项不延后它，提交/取消后重置。
+        let mut deadline = None;
+        loop {
+            let remaining = deadline
+                .map(|at: std::time::Instant| {
+                    at.saturating_duration_since(std::time::Instant::now())
+                })
+                .unwrap_or(std::time::Duration::from_millis(20));
+            let wait = remaining.min(std::time::Duration::from_millis(20));
+            let mut disconnected = false;
+            if pending.len() < commit_count {
+                match receiver.recv_batch_timeout(commit_count - pending.len(), wait) {
+                    Ok(items) => {
+                        if pending.is_empty() {
+                            deadline = Some(std::time::Instant::now() + commit_interval);
+                        }
+                        pending.extend(items);
+                    }
+                    Err(veil_core::queue::RecvError::Closed) => disconnected = true,
+                    Err(
+                        veil_core::queue::RecvError::Timeout | veil_core::queue::RecvError::Empty,
+                    ) => {}
+                    Err(veil_core::queue::RecvError::Cancelled) => disconnected = true,
+                }
+            } else if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+            if !pending.is_empty() {
+                if remaining_workers.load(Ordering::Acquire) == 0 {
+                    if let Ok(items) = receiver.try_recv_batch(commit_count - pending.len()) {
+                        pending.extend(items);
+                    }
+                }
+                let stop = stopped.load(Ordering::Acquire)
+                    || veil_core::progress::check_cancelled().is_err();
+                if stop
+                    || disconnected
+                    || pending.len() >= commit_count
+                    || remaining_workers.load(Ordering::Acquire) == 0
+                    || deadline.is_some_and(|at| std::time::Instant::now() >= at)
+                {
+                    // 数量/时间/断连/线程结束/停止任一条件达到，取走整批处理；队列中的其他项留待下一轮。
+                    let batch = std::mem::take(&mut pending);
+                    deadline = None;
+                    if stop {
+                        VeilManager::cancel_import_batch(batch);
+                    } else {
+                        let first_target = batch[0].target().to_owned();
+                        let _gate = transaction_gate
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if let Err(error) = manager.commit_import_batch(
+                            batch,
+                            session.keys.database.as_str(),
+                            &stopped,
+                        ) {
+                            stopped.store(true, Ordering::Release);
+                            if !matches!(error, veil_core::error::VeilError::Cancelled) {
+                                let name = match &error {
+                                    veil_core::error::VeilError::ImportBatchFailed {
+                                        file, ..
+                                    } => file.clone(),
+                                    _ => first_target,
+                                };
+                                let mut failure =
+                                    failure.lock().unwrap_or_else(|error| error.into_inner());
+                                if failure.is_none() {
+                                    *failure = Some((name, error));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if disconnected {
+                break;
+            }
+        }
+    });
+    if let Some(guard) = directory_guard.as_ref() {
+        if let Ok(credentials) = guard.credentials() {
+            for credential in credentials {
+                let _ =
+                    std::fs::remove_dir(manager.veil_dir.join(".staging").join(credential.lock_id));
+            }
+        }
+    }
+    let progress = progress.snapshot();
+    let completed = progress.completed_files;
+    let skipped = progress.skipped_files;
+    if let Some((name, source)) = failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        drop(directory_guard);
+        return Err(ServiceError::ImportFileFailed {
+            name,
+            completed,
+            skipped,
+            source,
+        });
+    }
+    if progress.cancel_requested && completed < files.len() as u64 {
+        return Err(ServiceError::ImportCancelled { completed, skipped });
+    }
+    veil_core::progress::finalizing();
+    Ok(container_view(
+        session.path(),
+        &manager.read_meta(session.keys.database.as_str())?,
+    ))
 }
 
 /// 尝试为单个文件准备加密并入提交队列，同名时以哈希判断是否跳过。
@@ -1211,7 +1194,7 @@ pub(crate) fn commit_plan(
 ) -> std::result::Result<ImportResult, ServiceError> {
     service.run("CommitImport", || {
         veil_core::logging::remember_sensitive(password);
-        let _lock = VeilService::space_lock_for_container(plan.container_id())?;
+        let _lock = crate::session::space_lock_for_container(plan.container_id())?;
         Ok(commit_import(plan, password)?)
     })
 }
@@ -3183,11 +3166,12 @@ mod session_tests {
             let manager = VeilManager::new(path.clone());
             let metadata = manager.init_veil("test", "password").unwrap();
             let app = VeilService::default();
-            *app.session.lock().unwrap() = Some(Session {
-                path: path.clone(),
-                veil_id: metadata.veil_id.clone(),
-                password: Zeroizing::new("password".into()),
-            });
+            app.set_fixture(Session::unlocked(
+                path.clone(),
+                metadata,
+                Zeroizing::new("password".into()),
+                None,
+            ));
             let count = if scenario == "last" { 1 } else { 24 };
             let sources = (0..count)
                 .map(|index| {
@@ -3197,7 +3181,7 @@ mod session_tests {
                 })
                 .collect();
             let worker = app.clone();
-            let container = path.clone();
+
             let interval = if scenario == "timer" {
                 std::time::Duration::from_millis(50)
             } else {
@@ -3206,14 +3190,17 @@ mod session_tests {
             let threshold = if scenario == "count" { 2 } else { 100 };
             let start = std::time::Instant::now();
             let task = std::thread::spawn(move || {
-                let _scope = worker.progress.begin(Operation::Import);
-                worker.import_sources_with_interval(
-                    sources,
-                    String::new(),
-                    &container,
-                    interval,
-                    threshold,
-                )
+                let _scope = worker.tasks.progress.begin(Operation::Import);
+                worker.with_session(|session| {
+                    import_sources_with_interval(
+                        &worker.tasks.progress,
+                        sources,
+                        String::new(),
+                        session,
+                        interval,
+                        threshold,
+                    )
+                })
             });
             if scenario == "timer" {
                 let limit = std::time::Instant::now() + std::time::Duration::from_secs(8);
@@ -3535,12 +3522,13 @@ mod session_tests {
         let manager = VeilManager::new(path.clone());
         let metadata = manager.init_veil("test", "password").unwrap();
         let app = VeilService::default();
-        *app.directory.write().unwrap() = Some(path.clone());
-        *app.session.lock().unwrap() = Some(Session {
+
+        app.set_fixture(Session::unlocked(
             path,
-            veil_id: metadata.veil_id.clone(),
-            password: Zeroizing::new("password".into()),
-        });
+            metadata,
+            Zeroizing::new("password".into()),
+            None,
+        ));
         let folder = root.path().join("album");
         std::fs::create_dir(&folder).unwrap();
         for index in 0..24 {
@@ -3605,12 +3593,13 @@ mod session_tests {
         let manager = VeilManager::new(path.clone());
         let metadata = manager.init_veil("test", "password").unwrap();
         let app = VeilService::default();
-        *app.directory.write().unwrap() = Some(path.clone());
-        *app.session.lock().unwrap() = Some(Session {
+
+        app.set_fixture(Session::unlocked(
             path,
-            veil_id: metadata.veil_id.clone(),
-            password: Zeroizing::new("password".into()),
-        });
+            metadata,
+            Zeroizing::new("password".into()),
+            None,
+        ));
         let first = root.path().join("first");
         let second = root.path().join("second");
         let standalone = root.path().join("single.txt");
@@ -3668,12 +3657,13 @@ mod session_tests {
             .acquire_directory(&root_id, crate::storage::locks::LockMode::Write)
             .unwrap();
         let app = VeilService::default();
-        *app.directory.write().unwrap() = Some(path.clone());
-        *app.session.lock().unwrap() = Some(Session {
+
+        app.set_fixture(Session::unlocked(
             path,
-            veil_id: metadata.veil_id.clone(),
-            password: Zeroizing::new("password".into()),
-        });
+            metadata,
+            Zeroizing::new("password".into()),
+            None,
+        ));
         let folder = root.path().join("input");
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("file"), b"test").unwrap();
@@ -3754,12 +3744,13 @@ mod session_tests {
         let manager = VeilManager::new(path.clone());
         let metadata = manager.init_veil("test", "password").unwrap();
         let app = VeilService::default();
-        *app.directory.write().unwrap() = Some(path.clone());
-        *app.session.lock().unwrap() = Some(Session {
+
+        app.set_fixture(Session::unlocked(
             path,
-            veil_id: metadata.veil_id.clone(),
-            password: Zeroizing::new("password".into()),
-        });
+            metadata,
+            Zeroizing::new("password".into()),
+            None,
+        ));
         let mut sources = Vec::new();
         for index in 0..12 {
             let path = root.path().join(format!("file-{index}.txt"));
@@ -3810,12 +3801,13 @@ mod session_tests {
         let manager = VeilManager::new(path.clone());
         let metadata = manager.init_veil("test", "password").unwrap();
         let app = VeilService::default();
-        *app.directory.write().unwrap() = Some(path.clone());
-        *app.session.lock().unwrap() = Some(Session {
+
+        app.set_fixture(Session::unlocked(
             path,
-            veil_id: metadata.veil_id.clone(),
-            password: Zeroizing::new("password".into()),
-        });
+            metadata,
+            Zeroizing::new("password".into()),
+            None,
+        ));
         let mut sources = Vec::new();
         for index in 0..24 {
             let path = root.path().join(format!("file-{index}.txt"));
@@ -3915,60 +3907,27 @@ mod session_tests {
         let second = source.join("second.txt");
         std::fs::write(&first, b"first").unwrap();
         std::fs::write(&second, b"second").unwrap();
-        let app = VeilService::default();
+
         let container = root.path().join("container");
-        *app.directory.write().unwrap() = Some(container.clone());
+
         let first_path = first.to_string_lossy().into_owned();
         let second_path = second.to_string_lossy().into_owned();
         let directory_path = source.to_string_lossy().into_owned();
         let keys = vec![directory_path.clone(), first_path.clone()];
-        let original_keys = keys.clone();
-        let session_lock = app.session.lock().unwrap();
-        let worker = app.clone();
-        let original = std::thread::spawn(move || {
-            worker.execute(ServiceRequest::ImportSessionFiles {
-                sources: original_keys,
-                directory: "target".into(),
-            })
-        });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !import_registry()
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|key| key.container == container)
-        {
-            assert!(std::time::Instant::now() < deadline, "导入任务未登记");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        // 重复判断只使用所选路径，目录内容和文件内容的变化不改变任务标识。
+        let original = register_import(&container, &keys, "target").unwrap();
         std::fs::write(&first, b"changed").unwrap();
         std::fs::write(source.join("added.txt"), b"new").unwrap();
-        let duplicate = VeilService::default();
-        *duplicate.directory.write().unwrap() = Some(container.clone());
-        let (send, receive) = std::sync::mpsc::channel();
-        let duplicate_thread = std::thread::spawn(move || {
-            let result = duplicate.execute(ServiceRequest::ImportSessionFiles {
-                sources: vec![first_path, directory_path],
-                directory: "target".into(),
-            });
-            send.send(matches!(result, Err(ServiceError::DuplicateImport)))
-                .unwrap();
-        });
-        let result = receive.recv_timeout(std::time::Duration::from_secs(2));
-        assert!(app.register_import(&keys, "other").is_ok());
-        assert!(app.register_import(&[second_path], "target").is_ok());
-        let other_container = VeilService::default();
-        *other_container.directory.write().unwrap() = Some(root.path().join("other-container"));
-        assert!(other_container.register_import(&keys, "target").is_ok());
-        drop(session_lock);
-        duplicate_thread.join().unwrap();
-        assert!(result.unwrap());
+
         assert!(matches!(
-            original.join().unwrap(),
-            Err(ServiceError::NotOpen)
+            register_import(&container, &[first_path, directory_path], "target"),
+            Err(ServiceError::DuplicateImport)
         ));
-        assert!(app.register_import(&keys, "target").is_ok());
+        assert!(register_import(&container, &keys, "other").is_ok());
+        assert!(register_import(&container, &[second_path], "target").is_ok());
+
+        assert!(register_import(&root.path().join("other-container"), &keys, "target").is_ok());
+        drop(original);
+        assert!(register_import(&container, &keys, "target").is_ok());
     }
 
     #[test]
@@ -3985,12 +3944,13 @@ mod session_tests {
         let manager = VeilManager::new(path.clone());
         let meta = manager.init_veil("test", "password").unwrap();
         let app = VeilService::default();
-        *app.directory.write().unwrap() = Some(path.clone());
-        *app.session.lock().unwrap() = Some(Session {
+
+        app.set_fixture(Session::unlocked(
             path,
-            veil_id: meta.veil_id.clone(),
-            password: Zeroizing::new("password".into()),
-        });
+            meta,
+            Zeroizing::new("password".into()),
+            None,
+        ));
         let first = root.path().join("first.txt");
         let conflict = root.path().join("conflict.txt");
         let last = root.path().join("last.txt");
@@ -4063,8 +4023,8 @@ mod session_tests {
     /// 异常：测试准备、业务调用或断言中的 panic 会使测试失败，不作为生产错误返回。
     /// 注意事项：本方法仅验证注释所述场景；涉及的环境和资源按测试体中的方式初始化与清理。
     fn failed_transfer_reports_failed_status() {
-        let app = VeilService::default();
-        *app.directory.write().unwrap() = Some(PathBuf::from("/test/container"));
+        let (_root, _, app, _) = stream_import_fixture();
+
         assert!(
             app.execute(ServiceRequest::ImportSessionFiles {
                 sources: vec![],

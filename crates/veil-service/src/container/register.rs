@@ -10,13 +10,21 @@ pub fn execute(
 ) -> Result<(), ServiceError> {
     service.run("RegisterContainer", || {
         veil_core::logging::remember_sensitive(password);
-        let metadata = crate::veil_ops::VeilManager::new(directory.into()).read_meta(password)?;
-        crate::config::AppConfig::load()?.register_directory(
-            directory,
-            &metadata.veil_id,
-            &metadata.veil_name,
-            &metadata.created_at,
-        )?;
-        Ok(())
+        verify_and_register(directory, password).map(|_| ())
     })
+}
+
+/// 使用已验证的身份登记目录，供单独登记和打开容器共用。
+pub(super) fn verify_and_register(
+    directory: &std::path::Path,
+    password: &str,
+) -> Result<String, ServiceError> {
+    let mut metadata = crate::veil_ops::VeilManager::new(directory.into()).read_meta(password)?;
+    crate::config::AppConfig::load()?.register_directory(
+        directory,
+        &metadata.veil_id,
+        &metadata.veil_name,
+        &metadata.created_at,
+    )?;
+    Ok(std::mem::take(&mut metadata.veil_id))
 }

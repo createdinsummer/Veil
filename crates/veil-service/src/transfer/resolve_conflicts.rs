@@ -14,20 +14,18 @@ pub fn execute(
     match direction {
         Direction::Import => service.run("ResolveSessionImportConflicts", || {
             let control = service
+                .tasks
                 .imports
-                .lock()
-                .map_err(|_| ServiceError::StateUnavailable)?
-                .clone()
+                .current()?
                 .ok_or(ServiceError::InvalidInput("导入任务已结束"))?;
             control.resolve(id, resolutions)?;
             Ok(())
         }),
         Direction::Export => service.run("ResolveSessionExportConflicts", || {
             let control = service
+                .tasks
                 .exports
-                .lock()
-                .map_err(|_| ServiceError::StateUnavailable)?
-                .clone()
+                .current()?
                 .ok_or(ServiceError::InvalidInput("导出任务已结束"))?;
             control.resolve(id, resolutions)?;
             Ok(())

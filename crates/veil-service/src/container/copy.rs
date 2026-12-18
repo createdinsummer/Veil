@@ -15,6 +15,7 @@ pub(crate) fn execute(
     service.run("MoveContainer", || {
         veil_core::logging::remember_sensitive(password);
         let _session_change = service
+            .tasks
             .serial
             .lock()
             .map_err(|_| ServiceError::StateUnavailable)?;

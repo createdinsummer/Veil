@@ -22,7 +22,11 @@ pub fn execute(
     full: bool,
 ) -> Result<(), ServiceError> {
     service.with_container(id, password, |manager| {
-        Ok(change(manager, password, new, full)?)
+        change(manager, password, new, full)?;
+        if let Some(identity) = &manager.expected_veil_id {
+            service.revoke(identity)?;
+        }
+        Ok(())
     })
 }
 
