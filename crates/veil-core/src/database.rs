@@ -408,7 +408,3 @@ pub fn session_key(conn: &NativeConnection, password: &str) -> Result<zeroize::Z
     raw.push('\'');
     Ok(raw)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/database_tests.rs"]
-mod tests;

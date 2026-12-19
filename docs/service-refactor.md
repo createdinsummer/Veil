@@ -129,7 +129,9 @@ import.rs
   私有函数        只在导入中使用的路径规则、判断和结果整理
 ```
 
-单元测试按模块放在 [tests/unit/](../crates/veil-service/tests/unit/)。导入的[命令行测试](../crates/veil-service/tests/unit/file/import_command_tests.rs)、[会话测试](../crates/veil-service/tests/unit/file/import_session_tests.rs)和[取消测试](../crates/veil-service/tests/unit/file/import_cancellation_tests.rs)共用 `import_` 文件名前缀。跨模块的集成测试直接放在 [tests/](../crates/veil-service/tests/)。
+单元测试按模块放在 [tests/unit/](../crates/veil-service/tests/unit/)，统一在 [tests/unit.rs](../crates/veil-service/tests/unit.rs) 声明。导入的[命令行测试](../crates/veil-service/tests/unit/file/import_command_tests.rs)、[会话测试](../crates/veil-service/tests/unit/file/import_session_tests.rs)和[取消测试](../crates/veil-service/tests/unit/file/import_cancellation_tests.rs)共用 `import_` 文件名前缀。通过公开接口验证的集成测试直接放在 [tests/](../crates/veil-service/tests/)。
+
+需要访问全局应用库的单元测试先调用 `crate::tempdir()`。这个辅助函数会为测试进程配置临时应用目录，再为当前用例创建独立的工作目录。
 
 一个文件可以有多个函数。创建容器的 `prepare`、`commit` 和直接创建入口都放在 `create.rs`。入口要写清每一步为什么发生，特别是哪些检查在提交前还要再做一次。
 
@@ -210,9 +212,9 @@ crates/veil-service/src/
 可在仓库根目录直接运行以下测试。第一项用同一来源验证 CLI 指定目录、指定文件名与图形端选目录的结果。后两项检查取消、失败和重试时的提交边界。
 
 ```bash
-cargo test --locked -p veil-service --lib same_source_maps_cli_directories_and_names_but_session_keeps_basename
-cargo test --locked -p veil-service --lib cancelling_import_preserves_committed_files_and_allows_retry
-cargo test --locked -p veil-service --lib partial_import_is_committed_and_retry_skips_only_matching_files
+cargo test --locked -p veil-service --test unit same_source_maps_cli_directories_and_names_but_session_keeps_basename
+cargo test --locked -p veil-service --test unit cancelling_import_preserves_committed_files_and_allows_retry
+cargo test --locked -p veil-service --test unit partial_import_is_committed_and_retry_skips_only_matching_files
 ```
 
 完整功能清单、旧代码定位、路由、会话约定和回归命令见[重构实施附录](service-refactor-appendix.md)。

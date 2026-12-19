@@ -1,5 +1,7 @@
-use super::*;
+use crate::error::VeilError;
+use crate::file_ops::*;
 use std::fs;
+use std::io::Write;
 use tempfile::TempDir;
 
 /// 验证取消发生在块边界：写到第 1 块密文后被取消，不再读第 2 块。

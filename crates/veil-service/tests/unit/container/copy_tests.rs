@@ -1,6 +1,6 @@
 //! 数据库文件复制与容器删除流程的测试模块。
 
-use super::{copy_container_database, copy_database_file};
+use crate::container::copy::{copy_container_database, copy_database_file};
 use crate::storage::{
     container::ContainerDb,
     locks::{LockManager, LockMode, LockOptions},
@@ -15,7 +15,7 @@ use std::time::Duration;
 /// 异常：测试准备、业务调用或断言中的 panic 会使测试失败，不作为生产错误返回。
 /// 注意事项：本方法仅验证注释所述场景；涉及的环境和资源按测试体中的方式初始化与清理。
 fn database_file_copy_is_byte_for_byte_without_source_transaction() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let id = veil_core::metadata::generate_veil_id();
     let directory = root.path().join(&id);
     let source = ContainerDb::create(&directory, &id, "source", "pw").unwrap();
@@ -42,7 +42,7 @@ fn database_file_copy_is_byte_for_byte_without_source_transaction() {
 /// 异常：测试准备、业务调用或断言中的 panic 会使测试失败，不作为生产错误返回。
 /// 注意事项：本方法仅验证注释所述场景；涉及的环境和资源按测试体中的方式初始化与清理。
 fn database_is_copied_and_reidentified_before_target_lock() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let source_id = veil_core::metadata::generate_veil_id();
     let target_id = veil_core::metadata::generate_veil_id();
     let source_path = root.path().join(&source_id);

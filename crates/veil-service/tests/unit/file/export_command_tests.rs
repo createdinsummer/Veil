@@ -1,6 +1,8 @@
-use super::*;
-use crate::session::streaming_fixture;
+use crate::ServiceError;
+use crate::session_support::streaming_fixture;
 use crate::veil_ops::AddFileSpec;
+use veil_core::error::VeilError;
+
 #[test]
 /// 验证进度回调发生 panic 时先取消后台传输，再等待线程退出，避免任务泄漏。
 /// 入参：无；由 Rust 测试运行器调用，场景数据在测试体内准备。

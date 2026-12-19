@@ -610,7 +610,3 @@ pub fn check_cancelled() -> crate::error::Result<()> {
 pub fn finalizing() {
     update(|p| p.phase = Phase::Finalizing);
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/progress_tests.rs"]
-mod tests;

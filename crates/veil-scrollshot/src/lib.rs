@@ -17,9 +17,9 @@
 //! 输出尺寸上限可配置，内存占用不随长图高度增长。
 
 /// 帧数据子模块：RGB24 帧结构、亮度采样与 FFmpeg PPM 管道的解析。
-mod frame;
+pub(crate) mod frame;
 /// 帧匹配子模块：帧间滚动位移估计、固定栏自动识别、画面运动探测。
-mod matching;
+pub(crate) mod matching;
 /// 拼接子模块：帧条带磁盘暂存、接缝选择、回滚去重与 PNG 流式写出。
 mod stitch;
 /// 视频子模块：FFmpeg 子进程的启动、生命周期管理与按抽样率逐帧读取。

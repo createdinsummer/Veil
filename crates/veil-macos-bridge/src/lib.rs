@@ -143,7 +143,3 @@ pub unsafe extern "C" fn veil_buffer_free(buffer: VeilBuffer) {
         bytes.zeroize();
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/bridge_tests.rs"]
-mod tests;

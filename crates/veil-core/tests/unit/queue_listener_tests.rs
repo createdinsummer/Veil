@@ -1,11 +1,14 @@
 //! 监听推送（listen_batches）的单元测试：数量阈值、时间阈值、关闭尾批、
 //! 取消不调消费回调、多监听器每条消息只投一次。
 
-use super::*;
+use crate::queue::*;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use std::{
     cell::Cell,
     sync::atomic::{AtomicUsize, Ordering},
 };
+
 /// 功能：为攒批监听测试提供可控制的数量和时间阈值。
 /// 入参：count: usize 为累计业务权重阈值；interval: Duration 为首项进入尾批后的等待阈值。
 /// 返回值：BatchPolicy，原样保存两个参数。

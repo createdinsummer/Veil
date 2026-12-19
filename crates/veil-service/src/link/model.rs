@@ -167,7 +167,3 @@ fn now() -> String {
 fn default_version() -> String {
     "1.0".to_string()
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/link/model_tests.rs"]
-mod tests;

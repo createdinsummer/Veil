@@ -1,4 +1,4 @@
-use super::validate_password_confirmation;
+use crate::commands::validate_password_confirmation;
 
 /// 验证两次交互密码不一致时稳定返回密码错误。
 #[test]

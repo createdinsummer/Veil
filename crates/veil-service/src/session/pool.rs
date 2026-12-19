@@ -8,21 +8,21 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub(super) type Key = blake3::Hash;
+pub(crate) type Key = blake3::Hash;
 
-struct Binding<T> {
+pub(crate) struct Binding<T> {
     session: Arc<Session>,
     tasks: Arc<TaskState>,
     context: T,
     // 0 秒关闭免密重开，当前会话由客户端在离开时关闭。
-    idle: Option<IdleTimeout>,
+    pub(crate) idle: Option<IdleTimeout>,
 }
 
-struct IdleTimeout {
+pub(crate) struct IdleTimeout {
     interval: Duration,
-    deadline: Instant,
+    pub(crate) deadline: Instant,
     // 文件传输可能在单次 I/O 或租约等待中跨过截止时间。只保护实际传输。
-    transfers: usize,
+    pub(crate) transfers: usize,
 }
 
 impl IdleTimeout {
@@ -44,7 +44,7 @@ impl<T> Binding<T> {
 /// 仅由文件传输的协调线程使用，工作线程只借用进度对象。
 pub(crate) struct FileTransfer<'a> {
     pub(crate) progress: &'a veil_core::progress::Progress,
-    pub(super) renewal: Option<TransferRenewal<'a>>,
+    pub(crate) renewal: Option<TransferRenewal<'a>>,
 }
 
 impl<'a> FileTransfer<'a> {
@@ -67,10 +67,10 @@ impl<'a> FileTransfer<'a> {
     }
 }
 
-pub(super) struct TransferRenewal<'a> {
+pub(crate) struct TransferRenewal<'a> {
     store: &'a dyn Store,
     key: Key,
-    next: Instant,
+    pub(crate) next: Instant,
     period: Duration,
 }
 
@@ -81,8 +81,8 @@ impl Drop for TransferRenewal<'_> {
     }
 }
 
-struct Registry<T> {
-    entries: RwLock<HashMap<Key, Binding<T>>>,
+pub(crate) struct Registry<T> {
+    pub(crate) entries: RwLock<HashMap<Key, Binding<T>>>,
     context: fn() -> T,
     wake: mpsc::Sender<Instant>,
 }
@@ -212,7 +212,7 @@ impl<T> Drop for Registry<T> {
 }
 
 /// 业务分发无需知道 HTTP 许可等传输层类型。
-pub(super) trait Store: Send + Sync {
+pub(crate) trait Store: Send + Sync {
     fn begin_file_transfer(
         &self,
         key: Key,
@@ -292,7 +292,7 @@ impl<T: Send + Sync> Store for Registry<T> {
 
 /// 每个令牌独立绑定会话、任务状态和调用方提供的上下文。端点没有默认容器。
 pub struct SessionPool<T = ()> {
-    registry: Arc<Registry<T>>,
+    pub(crate) registry: Arc<Registry<T>>,
     dispatcher: VeilService,
 }
 
@@ -383,7 +383,7 @@ impl<T: Clone + Send + Sync + 'static> SessionPool<T> {
         })
     }
 
-    fn publish(
+    pub(crate) fn publish(
         &self,
         (session, view): (Arc<Session>, ContainerView),
     ) -> Result<(Zeroizing<String>, ContainerView), ServiceError> {
@@ -400,7 +400,7 @@ impl<T: Clone + Send + Sync + 'static> SessionPool<T> {
         Ok((token, view))
     }
 
-    fn insert(
+    pub(crate) fn insert(
         &self,
         session: Arc<Session>,
         lifetime: Duration,
@@ -488,7 +488,3 @@ impl<T: Clone + Send + Sync + 'static> SessionPool<T> {
         crate::container::lock::execute(&self.get(token)?)
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/session/pool_tests.rs"]
-mod tests;

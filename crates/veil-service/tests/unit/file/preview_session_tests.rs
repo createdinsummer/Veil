@@ -1,9 +1,12 @@
-use super::*;
+use crate::file::preview::*;
 use crate::session::Session;
+use crate::veil_ops::VeilManager;
+use crate::{ServiceError, VeilService};
 use zeroize::Zeroizing;
+
 #[test]
 fn preview_enforces_type_size_and_exclusive_publication() {
-    let (root, manager, service, source) = crate::session::stream_import_fixture();
+    let (root, manager, service, source) = crate::session_support::stream_import_fixture();
     let output = root.path().join("preview");
     let destination = output.to_str().unwrap();
     // 无扩展名的真实文件不能走受限预览，外部打开仍可导出。
@@ -49,7 +52,7 @@ fn preview_enforces_type_size_and_exclusive_publication() {
 fn preview_can_read_during_shared_write_and_export_uses_shared_write() {
     #[cfg(debug_assertions)]
     veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let manager = VeilManager::new(root.path().join("container"));
     manager.init_veil("test", "password").unwrap();
     let source = root.path().join("source");

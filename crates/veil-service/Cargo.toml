@@ -4,6 +4,10 @@ edition.workspace = true
 version.workspace = true
 rust-version = "1.89"
 
+# tests/unit.rs 已经以测试模式编译库源码，跳过空的库测试目标。
+[lib]
+test = false
+
 # 特性开关：开启后可注入时钟偏移、故障点等测试钩子（只用于测试验证）。
 [features]
 fault-injection = ["veil-core/fault-injection"]

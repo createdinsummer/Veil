@@ -131,7 +131,7 @@ fn observe(pid: u32) -> Observation {
 /// 返回值：Some((&str,u64)) 为最后一个右括号后的状态字段借用及第 22 字段启动刻度；缺字段或数字无法解析为 None。
 /// 异常：不返回 Result，解析失败以 None 表达。
 /// 注意事项：只抽取所需字段，不完整校验 PID、括号配对或状态取值；起始刻度不是 Unix 时间，须结合系统启动身份。
-fn parse_linux_stat(stat: &str) -> Option<(&str, u64)> {
+pub(crate) fn parse_linux_stat(stat: &str) -> Option<(&str, u64)> {
     // comm 可包含空格及括号，必须从最后一个右括号后开始解析字段 3。
     // 括号后按空格切分：第 1 段是字段 3（状态），第 20 段（索引 19）是字段 22（启动时间）。
     let fields: Vec<_> = stat.rsplit_once(')')?.1.split_whitespace().collect();
@@ -306,7 +306,3 @@ fn observe(pid: u32) -> Observation {
 fn observe(_pid: u32) -> Observation {
     Observation::Unknown
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/execution/process_tests.rs"]
-mod tests;

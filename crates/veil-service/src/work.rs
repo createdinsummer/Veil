@@ -170,7 +170,3 @@ fn safe_veil_name(veil_name: &str) -> String {
 pub fn veil_name_with_suffix(veil_name: &str, creation_time: &str) -> String {
     format!("{}-{}", safe_veil_name(veil_name), creation_time)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/work_tests.rs"]
-mod tests;

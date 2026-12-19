@@ -283,7 +283,7 @@ fn import_registry() -> Arc<Mutex<HashSet<ImportKey>>> {
 
 /// 导入任务登记守卫（RAII）：插入登记簿成功后持有，请求结束析构时移除自身键，
 /// 保证重复判断在任务真正结束时才解除。
-struct ImportGuard {
+pub(crate) struct ImportGuard {
     /// 全局登记簿的引用。
     active: Arc<Mutex<HashSet<ImportKey>>>,
     /// 本任务自己的键（析构时移除）。
@@ -310,7 +310,7 @@ impl Drop for ImportGuard {
 /// 返回值：ImportGuard，持有本次唯一ImportKey，释放时移除。
 /// 异常：路径解析、目标非法或状态锁中毒返回相应错误；键已存在为DuplicateImport。
 /// 注意事项：来源只std::path::absolute后排序去重，不canonicalize符号链接，不完全消除“..”；内容变化不改变任务键。
-fn register_import(
+pub(crate) fn register_import(
     container: &Path,
     sources: &[String],
     directory: &str,
@@ -384,7 +384,7 @@ fn import_sources(
 /// 返回值：处理收敛且最后元数据读取成功返回ContainerView；同名内容相同的文件可自动跳过。
 /// 异常：输入/重复或互相包含目标、会话变化/锁/密码/文件/事务错误返回ServiceError；取消及文件失败携带完成/跳过数；子线程panic传播。
 /// 注意事项：不提供交互覆盖队列；文件清单全量驻内存，完成通道容量8，阈值触发还受调度/数据库影响。commit_count=0未在此验证，调用方须保证有效以免无法推进；已提交批次保留，取消仅在cancel_requested且未全完成时报告。
-fn import_sources_with_interval(
+pub(crate) fn import_sources_with_interval(
     transfer: &mut FileTransfer<'_>,
     sources: Vec<String>,
     directory: String,
@@ -735,7 +735,7 @@ fn import_sources_with_interval(
 /// 返回值：true表示比较认为相同且再次观察目标存在而跳过；false表示准备结果已入队，尚未保证文件引用提交。
 /// 异常：首次非同名错误传播；同名且内容不同/不可判定或比较时源目标缺失映射FileAlreadyExists；其他比较/投递错误传播。
 /// 注意事项：目标比较与再次存在检查不在同一事务，仍需后续提交版本保护；同名路径若在比较后消失会再次尝试写入，失败不自动回队。
-fn import_one_file(
+pub(crate) fn import_one_file(
     manager: &VeilManager,
     file: &crate::veil_ops::AddFileSpec,
     password: &str,
@@ -1291,9 +1291,9 @@ impl AddFileSpec {
 /// - cipher：随机命名的 .enc 密文文件名；size/hash：明文大小与哈希
 /// - base_key/base_hash：旧密文对应的密钥与哈希（用于内容不变检测）
 /// - unchanged：新旧大小与明文哈希一致时跳过追加版本，仍会替换密文引用
-struct Pending {
+pub(crate) struct Pending {
     /// 原导入请求，保存本地来源、内部目标及版本/覆盖约束。
-    spec: AddFileSpec,
+    pub(crate) spec: AddFileSpec,
     /// 准备事务确定的目标父目录节点ID，最终提交再次确认目录有效。
     parent: String,
     /// 该文件在父目录内的单级名称。
@@ -1303,7 +1303,7 @@ struct Pending {
     /// 稳定文件ID；覆盖沿用旧ID，新建时生成。
     identity: String,
     /// 准备时选中的活动数据密钥，最终提交须仍为活动密钥。
-    key: DataKey,
+    pub(crate) key: DataKey,
     /// 本轮新生成的12字节基础nonce，用于分块加密；重写内容需新值。
     nonce: [u8; 12],
     /// 本轮生成的随机密文名，开始为空，加密阶段填入。
@@ -1387,7 +1387,7 @@ pub(crate) struct ImportBatchContext {
 /// 批量提交线程把多个 QueuedImport 合并进一个短写事务统一应用。
 pub(crate) struct QueuedImport {
     /// 这批待提交文件的全部准备数据（密文名、密钥、版本等）。
-    pending: Vec<Pending>,
+    pub(crate) pending: Vec<Pending>,
     /// 提交前中止时的密文清理守卫。
     cancelled_files: CancelledFiles,
     /// 覆盖本批文件的租约；提交事务内要校验其凭证仍有效。
@@ -1474,13 +1474,13 @@ impl LockedDirectory {
 /// 业务定位：加密落盘与数据库提交之间隔着时间窗。若在中止/出错时
 /// 数据库尚未提交，这些新密文就是无人引用的垃圾，本结构在析构时
 /// 兜底删除它们；一旦事务已提交，则绝对不能删（数据库已引用）。
-struct CancelledFiles {
+pub(crate) struct CancelledFiles {
     /// 本次生成的待清理密文路径，由容器目录拼接，未强制绝对化。
-    files: Vec<PathBuf>,
+    pub(crate) files: Vec<PathBuf>,
     /// 本次创建的暂存目录路径，析构时尝试整目录移除。
-    staging: Vec<PathBuf>,
+    pub(crate) staging: Vec<PathBuf>,
     /// 是否必须保留密文；提交成功或结果不确定时置true，避免误删可能已引用内容。
-    committed: std::cell::Cell<bool>,
+    pub(crate) committed: std::cell::Cell<bool>,
 }
 
 impl Drop for CancelledFiles {
@@ -1678,7 +1678,7 @@ impl VeilManager {
     /// 返回值：按请求顺序返回密文名；batch=None 时引用已提交或重新确认，Some 时仅保证待提交项成功入队。
     /// 异常：重复/越界目标、源非文件、类型/版本/锁冲突、取消、加密/文件/数据库/队列错误或 CommitUncertain；活动密钥等内部不变量破坏可触发 unwrap panic。
     /// 注意事项：准备事务先创建目录并提交，再在事务外加密；新密文不覆盖发布，随后最终事务验证活动密钥/父节点/版本/租约。顺序为门锁→目录缓存锁→数据库事务，取凭证避开写事务以减少锁顺序反转。提交不确定先保留密文再重读确认；失败不能承诺所有磁盘/目录变更回滚。
-    fn add_files_inner(
+    pub(crate) fn add_files_inner(
         &self,
         files: &[AddFileSpec],
         password: &str,
@@ -2543,19 +2543,3 @@ fn log_commit_confirmation(directory: &Path, files: usize, confirmed: bool) {
         ],
     );
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/file/import_cancellation_tests.rs"]
-mod cancellation_tests;
-
-#[cfg(test)]
-#[path = "../../tests/unit/file/import_command_tests.rs"]
-mod command_tests;
-
-#[cfg(test)]
-#[path = "../../tests/unit/file/import_session_tests.rs"]
-mod session_tests;
-
-#[cfg(test)]
-#[path = "../../tests/unit/file/import_test_support.rs"]
-mod test_support;

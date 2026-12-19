@@ -1,6 +1,6 @@
 //! 显示编码检测和转换的单元测试。
 
-use super::*;
+use crate::output_encoding::*;
 
 /// 验证当前平台能返回受支持的显示编码。
 #[test]

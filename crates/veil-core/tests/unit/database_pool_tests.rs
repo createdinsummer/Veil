@@ -1,4 +1,11 @@
-use super::*;
+use crate::database;
+use crate::database::invalidate;
+use crate::database_pool::MAX_CONNECTIONS;
+use crate::error::VeilError;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+
 /// 功能：为连接复用和事务清理测试创建一份可读的最小数据库夹具。
 /// 入参：path: &Path 为隔离测试数据库位置；password: `Option<&str>` 为加密口令，None 使用普通库。
 /// 返回值：无；建立 data(value INTEGER) 表并插入数值 1。
@@ -154,7 +161,6 @@ fn cached_connection_rejects_external_rekey_and_accepts_new_password() {
 fn a_blocked_database_does_not_delay_other_databases() {
     let root = tempfile::tempdir().unwrap();
     let mut held = Vec::new();
-    let mut pools = Vec::new();
     let mut paths = Vec::new();
     // 建立 8 个各自独立、且都因 EXCLUSIVE 锁无法创建新连接的数据库池
     for index in 0..8 {
@@ -163,13 +169,9 @@ fn a_blocked_database_does_not_delay_other_databases() {
         let conn = database::open(&path, None, false).unwrap();
         // 占住独占写锁，让该库的后台连接创建卡在等待
         conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
-        let key = PoolKey::new(&path, None).unwrap();
-        let slot = registry().lock().unwrap().get(&key).unwrap().0.clone();
-        let pool = slot.pool.lock().unwrap().as_ref().unwrap().clone();
-        // 触发需要等待此数据库写锁的后台连接创建。
-        assert!(pool.get_timeout(Duration::from_millis(1)).is_err());
+        // 从同一个池再次借用，触发需要等待独占写锁的后台连接创建。
+        assert!(database::open_with_timeout(&path, None, false, Duration::from_millis(1)).is_err());
         held.push(conn);
-        pools.push(pool);
         paths.push(path);
     }
     let independent = root.path().join("independent");
@@ -177,7 +179,6 @@ fn a_blocked_database_does_not_delay_other_databases() {
     drop(held);
     assert!(result.is_ok(), "独立数据库不能被其他数据库的连接创建阻塞");
     drop(result);
-    drop(pools);
     for path in paths {
         invalidate(&path);
     }
@@ -197,9 +198,11 @@ fn pool_contention_preserves_sqlite_busy_retry_semantics() {
     let held = (0..MAX_CONNECTIONS)
         .map(|_| database::open(&path, None, false).unwrap())
         .collect::<Vec<_>>();
-    assert!(
-        matches!(database::open_with_timeout(&path,None,false,Duration::from_millis(5)),Err(VeilError::Database(error)) if busy(&error))
-    );
+    assert!(matches!(
+        database::open_with_timeout(&path, None, false, Duration::from_millis(5)),
+        Err(VeilError::Database(error))
+            if matches!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+    ));
     // 归还后可正常借用
     drop(held);
     assert!(database::open(&path, None, false).is_ok());

@@ -1,6 +1,9 @@
-use super::*;
-use crate::{ServiceError, VeilService};
-use veil_core::metadata::generate_veil_id;
+use crate::ServiceError;
+use crate::package::VeilPacker;
+use crate::package::unpack::*;
+use crate::session_support::streaming_fixture;
+use crate::storage::app::AppStore;
+use crate::workflow::WorkflowError;
 
 #[test]
 /// 验证解包准备与提交之间目标目录发生变化时，服务会在写入前再次拒绝。
@@ -9,25 +12,28 @@ use veil_core::metadata::generate_veil_id;
 /// 异常：测试准备、业务调用或断言中的 panic 会使测试失败，不作为生产错误返回。
 /// 注意事项：本方法仅验证注释所述场景；涉及的环境和资源按测试体中的方式初始化与清理。
 fn unpack_request_rechecks_dedicated_directory_before_writing() {
-    let temporary = tempfile::TempDir::new().unwrap();
+    let (temporary, manager, _) = streaming_fixture();
     let work = temporary.path().join("dedicated");
-    std::fs::create_dir(&work).unwrap();
+    let space = AppStore::global()
+        .unwrap()
+        .create_space("dedicated", Some(&work), true)
+        .unwrap();
+    let work = work.canonicalize().unwrap();
     let package = temporary.path().join("package.veil");
-    std::fs::write(&package, b"unchanged").unwrap();
+    VeilPacker::new(&package)
+        .pack_container(&manager, "password")
+        .unwrap();
     let link = temporary.path().join("test.veil-link");
-    let id = generate_veil_id();
-    let plan = UnpackPlan {
-        config: AppConfig::load_from(&temporary.path().join("app.db")).unwrap(),
-        package_path: package,
-        directory: work.join(&id),
-        veil_id: id,
-        name: "test".into(),
-        link_path: link.clone(),
-        work_root: work.clone(),
-        dedicated: true,
-    };
+    let plan = prepare_unpack(UnpackOptions {
+        package_path: package.to_str().unwrap(),
+        name: Some("test"),
+        work_name: Some(&space.id),
+        link_output: link.to_str(),
+    })
+    .unwrap();
     std::fs::write(work.join("existing"), b"keep").unwrap();
-    let result = crate::package::unpack::commit_plan(&VeilService::default(), plan, "password");
+    let result =
+        crate::package::unpack::commit_plan(&crate::VeilService::default(), plan, "password");
     assert!(
         matches!(result, Err(ServiceError::Workflow(WorkflowError::UnpackDirectoryExists(path))) if path == work)
     );

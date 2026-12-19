@@ -8,10 +8,6 @@ pub fn execute(service: &VeilService) -> Result<Vec<RecentContainer>, ServiceErr
     service.run("ListRecents", || read(&AppStore::global()?))
 }
 
-fn read(store: &AppStore) -> Result<Vec<RecentContainer>, ServiceError> {
+pub(crate) fn read(store: &AppStore) -> Result<Vec<RecentContainer>, ServiceError> {
     Ok(store.records("recent_div", 6)?)
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/container/recent_tests.rs"]
-mod tests;

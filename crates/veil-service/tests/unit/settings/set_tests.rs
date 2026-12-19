@@ -1,6 +1,6 @@
-use super::*;
-use crate::storage::app::DEFAULT_UNLOCK_CACHE_SECONDS;
+use crate::storage::app::*;
 use rusqlite::OptionalExtension;
+
 /// 功能：验证导入合并间隔：默认 1 秒；写入 5 持久化；0 与 61 被拒绝。
 /// 入参：无；测试自行构造空间、设置或路径样本。
 /// 返回值：无；所有断言通过即场景验证成功。
@@ -8,7 +8,7 @@ use rusqlite::OptionalExtension;
 /// 注意事项：用于验证本场景边界，不代表其他设置或路径形状也被接受。
 #[test]
 fn import_commit_interval_is_persistent_and_validated() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = crate::tempdir();
     let store = AppStore::open(directory.path()).unwrap();
     assert_eq!(store.import_commit_interval_seconds().unwrap(), 1);
     store
@@ -41,7 +41,7 @@ fn import_commit_interval_is_persistent_and_validated() {
 /// 注意事项：用于验证本场景边界，不代表其他设置或路径形状也被接受。
 #[test]
 fn import_commit_count_is_persistent_and_validated() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = crate::tempdir();
     let store = AppStore::open(directory.path()).unwrap();
     assert_eq!(store.import_commit_count().unwrap(), 8);
     for boundary in [1, 100] {
@@ -77,7 +77,7 @@ fn import_commit_count_is_persistent_and_validated() {
 /// 注意事项：用于验证本场景边界，不代表其他设置或路径形状也被接受。
 #[test]
 fn external_open_defaults_are_persistent_and_default_to_empty() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = crate::tempdir();
     let store = AppStore::open(directory.path()).unwrap();
     assert_eq!(
         store.user_setting(EXTERNAL_OPEN_DEFAULTS_SETTING).unwrap(),
@@ -112,7 +112,7 @@ fn external_open_defaults_are_persistent_and_default_to_empty() {
 /// 注意事项：用于验证本场景边界，不代表其他设置或路径形状也被接受。
 #[test]
 fn external_open_defaults_reject_invalid_entries() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = crate::tempdir();
     let store = AppStore::open(directory.path()).unwrap();
     for invalid in [
         serde_json::json!("com.apple.Preview"),
@@ -151,7 +151,7 @@ fn external_open_defaults_reject_invalid_entries() {
 /// 注意事项：用于验证本场景边界，不代表其他设置或路径形状也被接受。
 #[test]
 fn unlock_cache_setting_defaults_and_validates() {
-    let root = tempfile::TempDir::new().unwrap();
+    let root = crate::tempdir();
     let store = AppStore::open(root.path()).unwrap();
     assert_eq!(
         store.unlock_cache_seconds().unwrap(),

@@ -1,6 +1,9 @@
 //! 导入模块的测试专用辅助实现。
 
-use super::*;
+use crate::file::import::*;
+use crate::storage::locks::LeaseGuard;
+use crate::veil_ops::VeilManager;
+use veil_core::error::Result as CoreResult;
 
 impl QueuedImport {
     /// 为提交防御测试故意破坏首份待提交文件的密钥身份。

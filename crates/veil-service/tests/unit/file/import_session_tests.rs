@@ -1,8 +1,15 @@
-use super::*;
-use crate::session::{Session, stream_import_fixture};
+use crate::commands::ContainerHandle;
+use crate::file::import::*;
+use crate::session::Session;
+use crate::session_support::stream_import_fixture;
+use crate::veil_ops::VeilManager;
+use crate::{ServiceError, VeilService};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use veil_core::protocol::{Operation, Phase};
 use veil_protocol::{SessionImportAction, SessionImportResolution};
 use zeroize::Zeroizing;
+
 /// 在测试后台线程运行一个来源的流式导入，保留主线程处理冲突。
 /// 入参：app为服务；source（&Path）为外部文件或目录。
 /// 返回值：请求线程句柄，其结果为crate::ContainerView或ServiceError。
@@ -291,7 +298,7 @@ fn import_flushes_on_interval_finishes_last_batch_and_cleans_cancelled_queue() {
     #[cfg(debug_assertions)]
     veil_core::kdf::enable_fast_test_kdf();
     for scenario in ["timer", "count", "last", "cancel"] {
-        let root = tempfile::TempDir::new().unwrap();
+        let root = crate::tempdir();
         let path = root.path().join("container");
         let manager = VeilManager::new(path.clone());
         let metadata = manager.init_veil("test", "password").unwrap();
@@ -401,7 +408,7 @@ fn multi_file_preparation_and_commit_are_atomic_and_count_every_file() {
     veil_core::kdf::enable_fast_test_kdf();
     for scenario in ["ok", "key", "lease"] {
         let fail = scenario != "ok";
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::tempdir();
         let manager = VeilManager::new(root.path().join("container"));
         manager.init_veil("test", "password").unwrap();
         let source = root.path().join("source");
@@ -480,7 +487,7 @@ fn encrypted_import_records_commit_together_or_roll_back_together() {
     #[cfg(debug_assertions)]
     veil_core::kdf::enable_fast_test_kdf();
     for fail in [false, true] {
-        let root = tempfile::TempDir::new().unwrap();
+        let root = crate::tempdir();
         let manager = VeilManager::new(root.path().join("container"));
         manager.init_veil("test", "password").unwrap();
         let paths = [root.path().join("good"), root.path().join("bad")];
@@ -580,7 +587,7 @@ fn encrypted_import_records_commit_together_or_roll_back_together() {
 fn folder_workers_reuse_the_directory_lease_without_file_leases() {
     #[cfg(debug_assertions)]
     veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::TempDir::new().unwrap();
+    let root = crate::tempdir();
     let manager = VeilManager::new(root.path().join("container"));
     manager.init_veil("test", "password").unwrap();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -643,7 +650,7 @@ fn folder_workers_reuse_the_directory_lease_without_file_leases() {
 fn folder_import_uses_one_directory_lease_with_parallel_workers() {
     #[cfg(debug_assertions)]
     veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::TempDir::new().unwrap();
+    let root = crate::tempdir();
     let path = root.path().join("container");
     let manager = VeilManager::new(path.clone());
     let metadata = manager.init_veil("test", "password").unwrap();
@@ -715,7 +722,7 @@ fn folder_import_uses_one_directory_lease_with_parallel_workers() {
 fn mixed_file_and_multiple_folder_imports_use_their_own_scopes() {
     #[cfg(debug_assertions)]
     veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::TempDir::new().unwrap();
+    let root = crate::tempdir();
     let path = root.path().join("container");
     let manager = VeilManager::new(path.clone());
     let metadata = manager.init_veil("test", "password").unwrap();
@@ -769,7 +776,7 @@ fn mixed_file_and_multiple_folder_imports_use_their_own_scopes() {
 fn waiting_for_directory_lock_can_be_cancelled() {
     #[cfg(debug_assertions)]
     veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::TempDir::new().unwrap();
+    let root = crate::tempdir();
     let path = root.path().join("container");
     let manager = VeilManager::new(path.clone());
     let metadata = manager.init_veil("test", "password").unwrap();
@@ -830,7 +837,7 @@ fn waiting_for_directory_lock_can_be_cancelled() {
 fn shared_directory_lease_can_be_renewed_before_file_commit() {
     #[cfg(debug_assertions)]
     veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::TempDir::new().unwrap();
+    let root = crate::tempdir();
     let manager = VeilManager::new(root.path().join("container"));
     manager.init_veil("test", "password").unwrap();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -864,7 +871,7 @@ fn shared_directory_lease_can_be_renewed_before_file_commit() {
 fn parallel_small_file_import_keeps_every_file_and_reports_progress() {
     #[cfg(debug_assertions)]
     veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::TempDir::new().unwrap();
+    let root = crate::tempdir();
     let path = root.path().join("container");
     let manager = VeilManager::new(path.clone());
     let metadata = manager.init_veil("test", "password").unwrap();
@@ -915,7 +922,7 @@ fn parallel_small_file_import_keeps_every_file_and_reports_progress() {
 fn cancelling_import_preserves_committed_files_and_allows_retry() {
     #[cfg(debug_assertions)]
     veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::TempDir::new().unwrap();
+    let root = crate::tempdir();
     let path = root.path().join("container");
     let manager = VeilManager::new(path.clone());
     let metadata = manager.init_veil("test", "password").unwrap();
@@ -967,7 +974,7 @@ fn cancelling_import_preserves_committed_files_and_allows_retry() {
 fn individual_file_commit_does_not_finish_the_import_progress() {
     #[cfg(debug_assertions)]
     veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::TempDir::new().unwrap();
+    let root = crate::tempdir();
     let manager = VeilManager::new(root.path().join("container"));
     manager.init_veil("test", "password").unwrap();
     let source = root.path().join("file.txt");
@@ -1010,7 +1017,7 @@ fn individual_file_commit_does_not_finish_the_import_progress() {
 /// 异常：测试准备、业务调用或断言中的 panic 会使测试失败，不作为生产错误返回。
 /// 注意事项：本方法仅验证注释所述场景；涉及的环境和资源按测试体中的方式初始化与清理。
 fn duplicate_import_uses_container_target_and_selected_absolute_paths() {
-    let root = tempfile::TempDir::new().unwrap();
+    let root = crate::tempdir();
     let source = root.path().join("source");
     std::fs::create_dir(&source).unwrap();
     let first = source.join("first.txt");
@@ -1049,7 +1056,7 @@ fn duplicate_import_uses_container_target_and_selected_absolute_paths() {
 fn partial_import_is_committed_and_retry_skips_only_matching_files() {
     #[cfg(debug_assertions)]
     veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::TempDir::new().unwrap();
+    let root = crate::tempdir();
     let path = root.path().join("container");
     let manager = VeilManager::new(path.clone());
     let meta = manager.init_veil("test", "password").unwrap();

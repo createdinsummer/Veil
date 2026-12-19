@@ -48,7 +48,7 @@ fn delete_container_staged(
 /// 返回值：登记提交、删除目录和父目录同步均成功为 Ok(())。
 /// 异常：租约使用冲突、路径/归属无效、移动标记、SQL、目录删除或同步失败返回 VeilError。
 /// 注意事项：持有容器删除排他锁及空间共享锁；路径检查不阻止不遵循协议的外部文件替换。连接缓存失效只阻止后续复用，不中止已借出的连接。
-fn delete_container_in_store(
+pub(crate) fn delete_container_in_store(
     store: &mut AppStore,
     identity: &str,
     phase: &mut Option<&'static str>,
@@ -155,7 +155,3 @@ fn check_container_delete_registration(
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/container/delete_tests.rs"]
-mod container_delete_tests;

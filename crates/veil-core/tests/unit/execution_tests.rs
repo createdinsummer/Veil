@@ -7,9 +7,11 @@
 //! - Future 跨线程调度身份不变；未完成即丢弃记 Cancelled。
 //! - Future 析构完成前不宣告任务结束（其他进程不能提前回收锁）。
 //! - 日志上下文随调度线程恢复。
-use super::*;
-use std::sync::mpsc;
-use std::task::Waker;
+use crate::execution::*;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, mpsc};
+use std::task::{Context, Poll, Waker};
+use std::thread;
 use std::time::Duration;
 
 /// 功能：同步推进测试 Future 一次，以观察包装器的身份、状态和清理边界。

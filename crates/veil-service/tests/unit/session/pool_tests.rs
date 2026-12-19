@@ -1,18 +1,14 @@
-use super::*;
-use crate::session::container_view;
+use crate::ServiceError;
+use crate::session::pool::*;
+use crate::session::{Session, container_view};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 use veil_core::metadata::MetaData;
-
-impl VeilService {
-    pub(crate) fn fixture(session: Arc<Session>) -> Self {
-        let pool = SessionPool::default();
-        let token = pool.insert(session, Duration::ZERO).unwrap();
-        pool.get(&token).unwrap()
-    }
-}
+use zeroize::Zeroizing;
 
 #[test]
 fn clients_share_workers_but_keep_separate_tasks_and_sessions() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let pool = SessionPool::default();
     let meta = MetaData::new("shared".into());
     let issue = || {
@@ -66,7 +62,7 @@ fn session_preserves_version_conflicts() {
     use crate::veil_ops::AddFileSpec;
     #[cfg(debug_assertions)]
     veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::TempDir::new().unwrap();
+    let root = crate::tempdir();
     let pool = SessionPool::default();
     let (token, _) = pool
         .create_in_parent(
@@ -107,7 +103,7 @@ fn session_preserves_version_conflicts() {
 
 #[test]
 fn expired_session_is_dropped_without_requests_and_other_tokens_stay_live() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let pool = SessionPool::default();
     let meta = MetaData::new("expiry".into());
     let session = || {
@@ -150,7 +146,7 @@ fn reach_deadline(pool: &SessionPool, key: Key) {
 
 #[test]
 fn expired_binding_is_rejected_before_collection() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let pool = SessionPool::default();
     let session = Session::unlocked(
         root.path().to_owned(),
@@ -179,7 +175,7 @@ fn expired_binding_is_rejected_before_collection() {
 
 #[test]
 fn only_foreground_lookup_renews_its_token_and_borrowing_does_not() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let pool = SessionPool::default();
     let meta = MetaData::new("activity".into());
     let interval = Duration::from_secs(60);
@@ -231,7 +227,7 @@ fn only_foreground_lookup_renews_its_token_and_borrowing_does_not() {
 
 #[test]
 fn file_checkpoints_are_throttled_and_cannot_restore_revoked_sessions() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let pool = SessionPool::default();
     let session = Session::unlocked(
         root.path().to_owned(),
@@ -279,7 +275,7 @@ fn file_checkpoints_are_throttled_and_cannot_restore_revoked_sessions() {
 
 #[test]
 fn reaper_skips_blocked_file_io_without_renewing_and_resumes_afterwards() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let pool = SessionPool::default();
     let meta = MetaData::new("blocked".into());
     let issue = || {

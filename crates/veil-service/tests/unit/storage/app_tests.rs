@@ -1,4 +1,5 @@
-use super::*;
+use crate::storage::app::*;
+use std::path::Path;
 
 /// 功能：验证iOS 空间路径重绑：只接受本应用默认空间形状的迁移。
 /// 入参：无；测试自行构造空间、设置或路径样本。

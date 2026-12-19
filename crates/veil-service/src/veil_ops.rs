@@ -504,7 +504,3 @@ pub(crate) fn fault(stage: &str) {
     #[cfg(not(any(test, feature = "fault-injection")))]
     let _ = stage;
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/veil_ops_reclaim_tests.rs"]
-mod tests;

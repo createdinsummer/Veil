@@ -97,7 +97,3 @@ impl<W> ConflictQueue<W> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/transfer/resolve_conflicts_tests.rs"]
-mod tests;

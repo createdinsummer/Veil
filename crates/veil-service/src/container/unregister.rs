@@ -40,7 +40,3 @@ impl AppStore {
         Ok(())
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/container/unregister_tests.rs"]
-mod tests;

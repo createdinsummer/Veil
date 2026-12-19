@@ -1,11 +1,13 @@
-//! 本机应用库模块的测试专用辅助。
+//! 在第一次创建服务测试目录时，将应用库固定到当前进程专用的临时目录。
+use std::sync::OnceLock;
+use tempfile::TempDir;
 
-use super::*;
-
-pub(super) fn app_data_dir() -> Result<PathBuf> {
-    static TEST_DIRECTORY: OnceLock<tempfile::TempDir> = OnceLock::new();
-    Ok(TEST_DIRECTORY
-        .get_or_init(|| tempfile::TempDir::new().expect("测试目录"))
-        .path()
-        .into())
+pub(crate) fn tempdir() -> TempDir {
+    static ROOT: OnceLock<TempDir> = OnceLock::new();
+    let root = ROOT.get_or_init(|| {
+        let root = tempfile::tempdir().unwrap();
+        crate::storage::app::configure_app_data_dir(root.path().to_owned()).unwrap();
+        root
+    });
+    tempfile::tempdir_in(root).unwrap()
 }

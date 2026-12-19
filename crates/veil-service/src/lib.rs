@@ -21,7 +21,7 @@
 //! 对外公开的核心类型：SessionPool（会话池）、VeilService（请求分发）、ExecutionService 与
 //! ExecutionEndpoint（执行身份与状态查询）。
 
-// 业务入口按对象查找，子模块直接承接功能及单元测试。
+// 业务入口按对象查找，子模块直接承接功能。
 pub mod container;
 pub mod diagnostics;
 pub mod file;
@@ -32,13 +32,13 @@ pub mod space;
 pub mod transfer;
 
 // 会话、执行身份、登记、锁、数据访问及批处理支撑。
-mod batch_policy;
+pub(crate) mod batch_policy;
 pub mod config;
-mod deletion_queue;
-mod directory_cache;
+pub(crate) mod deletion_queue;
+pub(crate) mod directory_cache;
 pub mod execution;
-mod export_pipeline;
-mod import_pipeline;
+pub(crate) mod export_pipeline;
+pub(crate) mod import_pipeline;
 pub mod lifecycle;
 pub mod session;
 pub mod storage;
@@ -57,4 +57,4 @@ pub use execution::{ExecutionEndpoint, ExecutionServer, ExecutionService};
 pub use session::{ContainerView, FileView, ServiceError, SessionPool, VeilService};
 
 // 这些模块是服务实现依赖的核心能力，不包含界面适配逻辑。
-use veil_core::{error, file_ops, fsutil, jsonc, metadata, version};
+pub(crate) use veil_core::{error, file_ops, fsutil, jsonc, metadata, version};

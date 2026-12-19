@@ -1,4 +1,4 @@
-use super::*;
+use crate::frame::*;
 use std::io::Cursor;
 
 /// 验证 PPM 解析不会把像素区的空白字节（\n、\r、空格）误当成分隔符，

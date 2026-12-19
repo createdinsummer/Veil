@@ -118,7 +118,3 @@ pub fn compare_version_history(
         Ok(VersionRelation::Unrelated)
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/version_tests.rs"]
-mod tests;

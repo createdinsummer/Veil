@@ -25,7 +25,7 @@
 //! 查询规则——本进程的线程/任务由登记簿回答，其他进程先查进程实例再委托查询，
 //! 只有确认原持有者已结束才返回 Dead。
 
-mod process;
+pub(crate) mod process;
 
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -867,7 +867,3 @@ impl<F: Future> Future for TrackedFuture<F> {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/execution_tests.rs"]
-mod tests;

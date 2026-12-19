@@ -286,11 +286,3 @@ impl VeilManager {
             .map(|(_, unstable)| unstable)
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/file/export_session_tests.rs"]
-mod session_tests;
-
-#[cfg(test)]
-#[path = "../../tests/unit/file/export_command_tests.rs"]
-mod command_tests;

@@ -1,8 +1,8 @@
-use super::*;
+use crate::storage::app::AppStore;
 
 #[test]
 fn rename_keeps_binding_and_original_whitespace() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let mut store = AppStore::open(root.path()).unwrap();
     let original = store.default_space().unwrap();
     assert!(store.rename_space(&original.id, " ").is_err());

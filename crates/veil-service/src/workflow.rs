@@ -168,7 +168,3 @@ pub use crate::{
     container::create::{CreateOptions, CreatePlan},
     package::unpack::{UnpackOptions, UnpackPlan},
 };
-
-#[cfg(test)]
-#[path = "../tests/unit/workflow_tests.rs"]
-mod tests;

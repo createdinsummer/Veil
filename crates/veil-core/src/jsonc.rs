@@ -75,7 +75,7 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<(), VeilError> {
 /// 返回值：Ok(String) 为更新后的完整文本，包括仍附着在保留节点上的注释。
 /// 异常：旧文档无法解析、文档没有根值或新模型不能转为 JSON 值时返回 SerializationError。
 /// 注意事项：只改内存文档，不持久化文件；数组按索引匹配、对象按名称匹配，删除/替换节点不保证保留其原注释。
-fn update<T: Serialize>(previous: &str, value: &T) -> Result<String, VeilError> {
+pub(crate) fn update<T: Serialize>(previous: &str, value: &T) -> Result<String, VeilError> {
     let root = CstRootNode::parse(previous, &OPTIONS)
         .map_err(|error| VeilError::SerializationError(format!("解析 JSONC 失败: {error}")))?;
     let node = root
@@ -180,7 +180,3 @@ fn input_value(value: &Value) -> CstInputValue {
         ),
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/jsonc_tests.rs"]
-mod tests;

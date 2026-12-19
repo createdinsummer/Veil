@@ -721,7 +721,7 @@ fn read_chunk_ciphertext(
 /// 返回值：全部分块写入且输入精确结束时 Ok(())。
 /// 异常：取消、短读/写入、加密、分块格式或尾部检查失败返回 VeilError。
 /// 注意事项：发生错误时 writer 可能已有前面完整块或当前部分块；这里不负责原子发布或回滚输出。
-fn encrypt_reader(
+pub(crate) fn encrypt_reader(
     reader: &mut impl Read,
     writer: &mut impl Write,
     data_key: &[u8; DATA_KEY_LEN],
@@ -975,7 +975,3 @@ pub fn plaintext_digest(
     decrypt_file_to_writer(path, &mut digest, key, nonce, size)?;
     Ok(digest.0.finalize())
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/file_ops_tests.rs"]
-mod tests;

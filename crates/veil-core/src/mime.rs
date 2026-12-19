@@ -63,7 +63,3 @@ pub fn guess_mime(path: &str) -> Option<String> {
     // 映射表是 'static 字符串，返回时拷贝成拥有所有权的 String。
     Some(mime.to_owned())
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/mime_tests.rs"]
-mod tests;

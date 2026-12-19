@@ -64,7 +64,3 @@ impl Operation {
         matches!(self, Self::Import | Self::Export)
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/protocol/operation_tests.rs"]
-mod tests;

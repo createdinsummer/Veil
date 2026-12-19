@@ -33,7 +33,3 @@ impl AppStore {
         Ok(())
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/space/rename_tests.rs"]
-mod tests;

@@ -37,7 +37,7 @@ pub fn delete_space(identity: &str) -> Result<(), VeilError> {
     result
 }
 
-fn remove(
+pub(crate) fn remove(
     store: &mut AppStore,
     identity: &str,
     phase: &mut Option<&'static str>,
@@ -100,7 +100,3 @@ fn remove(
     drop(space_lock);
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/space/delete_tests.rs"]
-mod tests;

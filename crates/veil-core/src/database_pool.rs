@@ -42,7 +42,7 @@ use std::{
 use zeroize::Zeroizing;
 
 /// 单个数据库连接池允许同时持有的最大连接数。
-const MAX_CONNECTIONS: u32 = 16;
+pub(crate) const MAX_CONNECTIONS: u32 = 16;
 /// 全局登记表的淘汰触发阈值；达到 32 个时尝试淘汰最久未用的空闲池。
 /// 活跃池不会为满足阈值而被强制移除，因此登记表数量可能暂时超过 32。
 const MAX_DATABASES: usize = 32;
@@ -635,7 +635,3 @@ fn invalidate_matching(matches: impl Fn(&PoolKey) -> bool) {
         drop(pool);
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/database_pool_tests.rs"]
-mod tests;

@@ -1,4 +1,6 @@
-use super::*;
+use crate::fsutil::*;
+use std::fs;
+use std::io::Write;
 
 /// 验证原子替换后旧内容被完整新内容取代，且不残留临时文件。
 #[test]

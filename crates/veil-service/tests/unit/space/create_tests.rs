@@ -1,14 +1,17 @@
-use super::*;
+use crate::storage::app::AppStore;
+use std::path::Path;
+
 #[test]
 fn reject_invalid_or_duplicate_bindings_and_persist_success() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let app = root.path().join("app");
     let dir = root.path().join("space");
     std::fs::create_dir(&dir).unwrap();
     let file = root.path().join("file");
     std::fs::write(&file, b"x").unwrap();
-    let register =
-        |name: &str, path: Option<&Path>| super::register(name, path, || AppStore::open(&app));
+    let register = |name: &str, path: Option<&Path>| {
+        crate::space::create::register(name, path, || AppStore::open(&app))
+    };
     assert!(register(" ", None).is_err());
     assert!(!app.exists());
     for path in [Path::new("relative"), &file] {

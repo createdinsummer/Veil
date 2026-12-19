@@ -428,11 +428,3 @@ impl VeilManager {
         ContainerDb::create(&self.veil_dir, identity, name, password)?.metadata()
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/container/create_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../../tests/unit/container/create_session_tests.rs"]
-mod session_tests;

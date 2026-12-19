@@ -1,4 +1,5 @@
-use super::*;
+use crate::work::*;
+use std::path::PathBuf;
 
 #[test]
 /// 验证工作目录和链接路径按配置文件所在目录解析，而不依赖启动时当前目录。
@@ -7,7 +8,7 @@ use super::*;
 /// 异常：测试准备、业务调用或断言中的 panic 会使测试失败，不作为生产错误返回。
 /// 注意事项：本方法仅验证注释所述场景；涉及的环境和资源按测试体中的方式初始化与清理。
 fn paths_are_relative_to_config_directory() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::tempdir();
     let custom =
         WorkConfig::custom_work("archive".into(), PathBuf::from("../archive"), None).unwrap();
     assert_eq!(

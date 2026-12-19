@@ -938,7 +938,3 @@ pub(crate) fn run_mapped(
     progress::finalizing();
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/import_pipeline_tests.rs"]
-mod tests;

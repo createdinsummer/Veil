@@ -10,6 +10,8 @@ license = "Apache-2.0"
 # 库目标：给其他程序（如 GUI 工具）提供 convert / Stitcher 等编程接口。
 [lib]
 name = "veil_scrollshot"
+# tests/unit.rs 已经以测试模式编译库源码，跳过空的库测试目标。
+test = false
 
 # 二进制目标：同名命令行程序，入口在 src/main.rs。
 [[bin]]

@@ -303,7 +303,3 @@ fn is_external_mount(root: &Path) -> bool {
         matches!(kind, 2 | 3) && !home_is_here
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/volume_tests.rs"]
-mod tests;

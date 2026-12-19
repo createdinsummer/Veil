@@ -118,7 +118,3 @@ impl VeilManager {
         Ok((bytes, unstable))
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/file/preview_session_tests.rs"]
-mod session_tests;

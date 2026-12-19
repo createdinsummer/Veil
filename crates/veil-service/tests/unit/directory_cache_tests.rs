@@ -1,4 +1,6 @@
-use super::*;
+use crate::directory_cache::*;
+use std::sync::Mutex;
+
 #[test]
 /// 验证多个工作线程并发确保同一目录时只共享一次成功创建结果。
 /// 入参：无；由 Rust 测试运行器调用，场景数据在测试体内准备。
@@ -6,7 +8,7 @@ use super::*;
 /// 异常：测试准备、业务调用或断言中的 panic 会使测试失败，不作为生产错误返回。
 /// 注意事项：本方法仅验证注释所述场景；涉及的环境和资源按测试体中的方式初始化与清理。
 fn concurrent_threads_share_created_directories() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let cache = DirectoryCache::default();
     std::thread::scope(|scope| {
         for i in 0..32 {
@@ -30,7 +32,7 @@ fn concurrent_threads_share_created_directories() {
 /// 异常：测试准备、业务调用或断言中的 panic 会使测试失败，不作为生产错误返回。
 /// 注意事项：本方法仅验证注释所述场景；涉及的环境和资源按测试体中的方式初始化与清理。
 fn failed_creation_is_not_cached_and_can_be_retried() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let path = root.path().join("blocked");
     let cache = DirectoryCache::default();
     std::fs::write(&path, b"keep").unwrap();
@@ -51,7 +53,7 @@ fn container_cache_ignores_rollback_and_is_shared_between_workers_and_batches() 
     use crate::veil_ops::{AddFileSpec, ImportBatchContext, VeilManager};
     use std::sync::{Arc, atomic::AtomicBool};
     veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let manager = VeilManager::new(root.path().join("container"));
     manager.init_veil("test", "password").unwrap();
     let (guard, scopes) = manager

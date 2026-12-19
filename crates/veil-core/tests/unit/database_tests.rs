@@ -1,5 +1,8 @@
-use super::*;
+use crate::database::*;
+use crate::error::VeilError;
+use rusqlite::Connection as NativeConnection;
 use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 /// 验证重试只在 SQLite 临时繁忙（BUSY）时发生，其他错误不重放。
 #[test]

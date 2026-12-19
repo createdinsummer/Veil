@@ -1,4 +1,9 @@
-use super::*;
+use crate::ExecutionService;
+use crate::execution::transport::*;
+use crate::execution::{ExecutionOwner, Liveness};
+use std::io::Write;
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::time::{Duration, Instant};
 
 #[test]
 /// 验证无效认证或畸形请求不会被当成执行身份死亡的证据。
@@ -17,11 +22,12 @@ fn endpoint_authentication_and_invalid_requests_never_report_dead() {
         Liveness::Alive
     );
     // 凭证错误：请求被拒绝。
-    let mut wrong_key = server.endpoint().clone();
-    wrong_key.capability = "not-the-capability".into();
+    let mut endpoint = serde_json::to_value(server.endpoint()).unwrap();
+    let capability = endpoint["capability"].as_str().unwrap();
+    assert!(!format!("{:?}", server.endpoint()).contains(capability));
+    endpoint["capability"] = "not-the-capability".into();
+    let wrong_key = serde_json::from_value(endpoint).unwrap();
     assert!(query(&wrong_key, &owner, Duration::from_secs(1)).is_err());
-    // Debug 输出不泄露凭证。
-    assert!(!format!("{:?}", server.endpoint()).contains(&server.endpoint().capability));
     // 端点地址被改成外部地址：本地校验拒绝。
     let mut external = server.endpoint().clone();
     external.address = "192.0.2.1:12345".parse().unwrap();
@@ -83,15 +89,9 @@ fn partial_or_oversized_requests_do_not_stop_control_service() {
 fn timeout_is_an_error_not_evidence_of_death() {
     // 造一个没人应答的端点（监听但从不 accept）。
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let endpoint = ExecutionEndpoint {
-        address: listener.local_addr().unwrap(),
-        process: ExecutionService::global()
-            .unwrap()
-            .runtime()
-            .process()
-            .clone(),
-        capability: "private".into(),
-    };
+    let server = ExecutionService::global().unwrap().listen().unwrap();
+    let mut endpoint = server.endpoint().clone();
+    endpoint.address = listener.local_addr().unwrap();
     let owner = ExecutionOwner::Process {
         process: endpoint.process.clone(),
     };
@@ -112,12 +112,13 @@ fn fragmented_request_is_accepted_before_deadline() {
     let service = ExecutionService::global().unwrap();
     let server = service.listen().unwrap();
     let endpoint = server.endpoint();
-    let request = Query {
-        version: PROTOCOL_VERSION,
-        process: endpoint.process.clone(),
-        capability: endpoint.capability.clone(),
-        owner: service.runtime().process_owner(),
-    };
+    let wire = serde_json::to_value(endpoint).unwrap();
+    let request = serde_json::json!({
+        "version": PROTOCOL_VERSION,
+        "process": endpoint.process,
+        "capability": wire["capability"],
+        "owner": service.runtime().process_owner(),
+    });
     // 手工构造一帧报文，故意拆成两段发送。
     let body = serde_json::to_vec(&request).unwrap();
     let mut frame = (body.len() as u32).to_be_bytes().to_vec();
@@ -127,6 +128,7 @@ fn fragmented_request_is_accepted_before_deadline() {
     stream.write_all(&frame[..1]).unwrap();
     std::thread::sleep(Duration::from_millis(20));
     stream.write_all(&frame[1..]).unwrap();
-    let reply: Reply = receive(&mut stream, Instant::now() + Duration::from_secs(1)).unwrap();
-    assert_eq!(reply.liveness, Liveness::Alive);
+    let reply: serde_json::Value =
+        receive(&mut stream, Instant::now() + Duration::from_secs(1)).unwrap();
+    assert_eq!(reply["liveness"], serde_json::json!(Liveness::Alive));
 }

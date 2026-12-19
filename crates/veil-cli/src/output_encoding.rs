@@ -181,7 +181,7 @@ impl DisplayEncoding {
 /// 返回值：Windows读当前控制台输出代码页；其他平台Utf8。
 /// 异常：无Result返回，系统未知值保留Unknown。
 /// 注意事项：每次调用都会检测，不缓存；控制台代码页可被外部改变。
-fn get_display_encoding() -> DisplayEncoding {
+pub(crate) fn get_display_encoding() -> DisplayEncoding {
     get_display_encoding_impl()
 }
 
@@ -337,7 +337,3 @@ fn convert_utf8_to_encoding(utf8_str: &str, encoding: DisplayEncoding) -> Vec<u8
 fn convert_utf8_to_encoding(utf8_str: &str, _encoding: DisplayEncoding) -> Vec<u8> {
     utf8_str.as_bytes().to_vec()
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/output_encoding_tests.rs"]
-mod tests;

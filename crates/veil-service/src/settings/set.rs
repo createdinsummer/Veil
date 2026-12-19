@@ -137,7 +137,3 @@ fn valid_bundle_id(bundle_id: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/settings/set_tests.rs"]
-mod tests;

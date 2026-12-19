@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 mod command;
-mod pool;
+pub(crate) mod pool;
 pub(crate) use pool::FileTransfer;
 pub use pool::SessionPool;
 mod error;
@@ -26,7 +26,7 @@ pub struct VeilService {
     pub(crate) resources: Arc<Resources>,
     pub(crate) tasks: Arc<TaskState>,
     // 未绑定的分发句柄仅处理空间、设置、终端计划等请求。
-    session_key: Option<pool::Key>,
+    pub(crate) session_key: Option<pool::Key>,
 }
 
 pub(crate) struct Resources {
@@ -127,7 +127,7 @@ impl Session {
         &self.container.manager.veil_dir
     }
 
-    fn id(&self) -> &str {
+    pub(crate) fn id(&self) -> &str {
         self.container
             .manager
             .expected_veil_id
@@ -290,10 +290,3 @@ fn overlapping_container(
         })
         .map(|r| r.div_id))
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/session/test_support.rs"]
-mod test_support;
-
-#[cfg(test)]
-pub(crate) use test_support::{stream_import_fixture, streaming_fixture};

@@ -1,6 +1,8 @@
 //! CancelledFiles 守卫的单元测试模块。
 
-use super::*;
+use crate::file::import::*;
+use std::fs;
+
 /// 验证取消清理只删未提交密文：committed=false 的守卫析构时删文件，
 /// committed=true 的守卫析构时必须保留已提交密文。
 #[test]
@@ -9,7 +11,7 @@ use super::*;
 /// 异常：测试准备、业务调用或断言中的 panic 会使测试失败，不作为生产错误返回。
 /// 注意事项：本方法仅验证注释所述场景；涉及的环境和资源按测试体中的方式初始化与清理。
 fn cancellation_cleans_only_uncommitted_files() {
-    let root = tempfile::TempDir::new().unwrap();
+    let root = crate::tempdir();
     let staged_dir = root.path().join("staging");
     fs::create_dir(&staged_dir).unwrap();
     let uncommitted = root.path().join("uncommitted.enc");

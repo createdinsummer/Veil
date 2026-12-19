@@ -10,7 +10,7 @@
 //! 查询规则：只有确认原持有者已结束才返回 Dead；缺记录、超时、权限不足
 //! 一律返回 Unknown，按租约到期处理，绝不无凭据地回收。
 
-mod transport;
+pub(crate) mod transport;
 
 pub use transport::{ExecutionEndpoint, ExecutionServer};
 // 从 core 再导出执行相关的公共类型，业务层引用时无需直接依赖 core。

@@ -1,5 +1,6 @@
-use super::*;
-use crate::{ServiceError, VeilService};
+use crate::ServiceError;
+use crate::workflow::*;
+use std::path::Path;
 
 #[test]
 /// 验证服务层独立执行输入校验，不依赖 CLI 层预先过滤非法请求。
@@ -8,7 +9,8 @@ use crate::{ServiceError, VeilService};
 /// 异常：测试准备、业务调用或断言中的 panic 会使测试失败，不作为生产错误返回。
 /// 注意事项：本方法仅验证注释所述场景；涉及的环境和资源按测试体中的方式初始化与清理。
 fn service_rejects_invalid_inputs_without_cli() {
-    let service = VeilService::default();
+    let temporary = crate::tempdir();
+    let service = crate::VeilService::default();
     assert!(matches!(
         crate::container::create::prepare(
             &service,
@@ -45,7 +47,6 @@ fn service_rejects_invalid_inputs_without_cli() {
         crate::container::validate_password::execute(&service, ""),
         Err(ServiceError::Workflow(WorkflowError::PasswordEmpty))
     ));
-    let temporary = tempfile::TempDir::new().unwrap();
     let package = temporary.path().join("existing.veil");
     std::fs::write(&package, b"keep").unwrap();
     assert!(

@@ -75,4 +75,4 @@ pub mod volume;
 /// 数据库底层：普通 SQLite 应用库与 SQLCipher 容器库的统一连接能力。
 pub mod database;
 /// 数据库连接池（crate 私有）。
-mod database_pool;
+pub(crate) mod database_pool;

@@ -126,11 +126,13 @@ iOS 客户端位于 `apps/veil-ios`，需要 Xcode、XcodeGen 和 Rust 的 iOS �
 
 | 目录 | 内容 |
 | --- | --- |
-| `tests/unit/` | 单元测试和专用辅助代码。通过 `#[cfg(test)]` 和 `#[path]` 接入原模块，可以直接验证私有实现 |
-| `tests/*.rs` | Cargo 自动发现的集成测试，共用辅助代码放在 `tests/common/` |
+| `tests/*.rs` | Cargo 自动发现的测试入口。验证公开接口时直接引用对应的库，共用辅助代码放在 `tests/common/` |
+| `tests/unit.rs` 和 `tests/unit/` | 需要访问 crate 内部实现的用例。由 `unit.rs` 引入库源码并按目录声明测试模块，业务源码无需声明测试 |
 | `tests/doc/` | CLI 的可编译文档示例，由 `cargo test --doc` 验证 |
 
-在仓库根目录运行 `cargo test -p veil-service` 可执行该 crate 的测试。只验证会话池时可运行 `cargo test -p veil-service --lib session::pool::tests`。
+在仓库根目录运行 `cargo test -p veil-service` 可执行该 crate 的测试。只验证会话池时可运行 `cargo test -p veil-service --test unit session::pool_tests`。
+
+新增用例优先参考 [veil-http 的路由测试](crates/veil-http/tests/routes.rs)，直接调用公开接口。需要检查内部状态时，在对应的 `tests/unit/` 目录添加用例，并在 [tests/unit.rs](crates/veil-service/tests/unit.rs) 注册模块。采用这一结构的 crate 通过 `[lib]` 下的 `test = false` 跳过空的库测试目标，Cargo 仍会发现 `tests/` 中的入口并执行文档测试。
 
 ## 许可证
 

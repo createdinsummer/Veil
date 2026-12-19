@@ -1,6 +1,6 @@
 //! 容器删除流程的测试模块（生命周期锁、失败回滚行为）。
 
-use super::delete_container_in_store;
+use crate::container::delete::delete_container_in_store;
 use crate::storage::app::AppStore;
 
 /// 为容器删除测试准备独立应用库和已登记的假容器目录。
@@ -9,7 +9,7 @@ use crate::storage::app::AppStore;
 /// 异常：临时目录、数据库、文件写入或登记失败通过 unwrap 触发 panic，使测试准备失败。
 /// 注意事项：测试删除不需解密，故意不用真实容器数据库；必须保留 TempDir 至测试结束，避免资源提前清理。
 fn fixture() -> (tempfile::TempDir, AppStore, String, std::path::PathBuf) {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let mut store = AppStore::open(&root.path().join("app")).unwrap();
     let space = store.create_space("delete", None, false).unwrap();
     let id = veil_core::metadata::generate_veil_id();

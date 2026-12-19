@@ -29,7 +29,7 @@ pub fn delete_space_record(identity: &str) -> Result<(), VeilError> {
     remove(&mut AppStore::global()?, identity)
 }
 
-fn remove(store: &mut AppStore, identity: &str) -> Result<(), VeilError> {
+pub(crate) fn remove(store: &mut AppStore, identity: &str) -> Result<(), VeilError> {
     // 空间独占锁：整个删除过程排斥并发的容器移动/复制与空间删除。
     let space_lock = store.acquire_space_exclusive_lock(identity)?;
     let tx = store
@@ -55,7 +55,3 @@ fn remove(store: &mut AppStore, identity: &str) -> Result<(), VeilError> {
     drop(space_lock);
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/space/delete_record_tests.rs"]
-mod tests;

@@ -1,6 +1,27 @@
-use super::*;
-use crate::session::streaming_fixture;
-use crate::{commands::PackPlan, config::ResolvedVeil, workflow::WorkflowError};
+use crate::ServiceError;
+use crate::file::import::*;
+use crate::package::pack::prepare_pack;
+use crate::session_support::streaming_fixture;
+use crate::veil_ops::VeilManager;
+use crate::workflow::WorkflowError;
+use veil_core::error::VeilError;
+
+fn registered_container() -> (tempfile::TempDir, VeilManager, String) {
+    #[cfg(debug_assertions)]
+    veil_core::kdf::enable_fast_test_kdf();
+    let root = crate::tempdir();
+    let pool = crate::SessionPool::default();
+    let (token, view) = pool
+        .create_in_parent(
+            root.path().display().to_string(),
+            "test".into(),
+            "password".into(),
+        )
+        .unwrap();
+    pool.remove(&token).unwrap();
+    (root, VeilManager::new(view.path.into()), view.id)
+}
+
 #[test]
 /// 验证导入等待冲突选择期间其他文件仍提交，并对映射目标目录持有正确的范围锁。
 /// 入参：无；由 Rust 测试运行器调用，场景数据在测试体内准备。
@@ -88,31 +109,13 @@ fn command_import_continues_while_waiting_for_a_choice_and_uses_mapped_directory
 /// 异常：测试准备、业务调用或断言中的 panic 会使测试失败，不作为生产错误返回。
 /// 注意事项：本方法仅验证注释所述场景；涉及的环境和资源按测试体中的方式初始化与清理。
 fn import_choices_preserve_content_and_reject_stale_confirmation() {
-    #[cfg(debug_assertions)]
-    veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::TempDir::new().unwrap();
-    let directory = root.path().join("container");
-    let manager = VeilManager::new(directory.clone());
-    let metadata = manager.init_veil("test", "password").unwrap();
-    let handle = ContainerHandle {
-        resolved: ResolvedVeil {
-            veil_name: "test".into(),
-            veil_id: metadata.veil_id.clone(),
-            veil_dir: directory,
-            link_path: None,
-            recovered_link: false,
-        },
-    };
+    let (root, manager, id) = registered_container();
     let source = root.path().join("source");
     std::fs::write(&source, b"original").unwrap();
     manager
         .add_files(&[AddFileSpec::new(&source, "file")], "password")
         .unwrap();
-    let plan = || ImportPlan {
-        container: handle.clone(),
-        files: vec![AddFileSpec::new(&source, "file").without_overwrite()],
-        skipped: 0,
-    };
+    let plan = || prepare_import(&id, &source, Some("file")).unwrap();
     assert!(commit_import(plan(), "password").is_err());
     let skipped = plan()
         .resolve_conflicts("password", |conflict| {
@@ -144,11 +147,7 @@ fn import_choices_preserve_content_and_reject_stale_confirmation() {
         b"concurrent edit"
     );
     manager.create_directory("folder", "password").unwrap();
-    let directory_plan = ImportPlan {
-        container: handle,
-        files: vec![AddFileSpec::new(&source, "folder")],
-        skipped: 0,
-    };
+    let directory_plan = prepare_import(&id, &source, Some("folder")).unwrap();
     assert!(
         directory_plan
             .resolve_conflicts("password", |conflict| {
@@ -166,50 +165,26 @@ fn import_choices_preserve_content_and_reject_stale_confirmation() {
 /// 异常：测试准备、业务调用或断言中的 panic 会使测试失败，不作为生产错误返回。
 /// 注意事项：本方法仅验证注释所述场景；涉及的环境和资源按测试体中的方式初始化与清理。
 fn import_and_pack_requests_execute_and_preserve_existing_output() {
-    #[cfg(debug_assertions)]
-    veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::TempDir::new().unwrap();
-    let directory = root.path().join("container");
-    let manager = VeilManager::new(directory.clone());
-    let metadata = manager.init_veil("test", "password").unwrap();
-    let handle = ContainerHandle {
-        resolved: ResolvedVeil {
-            veil_name: "test".into(),
-            veil_id: metadata.veil_id.clone(),
-            veil_dir: directory,
-            link_path: None,
-            recovered_link: false,
-        },
-    };
+    let (root, _manager, id) = registered_container();
     let source = root.path().join("file.txt");
     std::fs::write(&source, b"hello").unwrap();
-    let plan = ImportPlan {
-        container: handle.clone(),
-        skipped: 0,
-        files: vec![AddFileSpec::new(&source, "file.txt")],
-    };
-    let service = VeilService::default();
+    let plan = prepare_import(&id, &source, None).unwrap();
+    let service = crate::VeilService::default();
     let result = crate::file::import::commit_plan(&service, plan, "password").unwrap();
 
     assert_eq!(result.targets, ["file.txt"]);
     assert_eq!(result.encrypted_names.len(), 1);
 
     let output = root.path().join("output.veil");
+    let plan = prepare_pack(&id, output.to_str()).unwrap();
     std::fs::write(&output, b"keep").unwrap();
-    let plan = PackPlan {
-        container: handle.clone(),
-        output: output.clone(),
-    };
     assert!(matches!(
         crate::package::pack::commit_plan(&service, plan, "password"),
         Err(ServiceError::Workflow(WorkflowError::PackOutputExists(_)))
     ));
     assert_eq!(std::fs::read(&output).unwrap(), b"keep");
     std::fs::remove_file(&output).unwrap();
-    let plan = PackPlan {
-        container: handle,
-        output: output.clone(),
-    };
+    let plan = prepare_pack(&id, output.to_str()).unwrap();
     let result = crate::package::pack::commit_plan(&service, plan, "password").unwrap();
 
     assert_eq!(result.file_count, 1);

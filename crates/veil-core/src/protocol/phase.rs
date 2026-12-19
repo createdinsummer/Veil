@@ -87,7 +87,3 @@ impl Phase {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/protocol/phase_tests.rs"]
-mod tests;

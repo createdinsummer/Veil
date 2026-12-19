@@ -147,7 +147,7 @@ pub fn move_container(identity: &str, target_space: &str, password: &str) -> Res
 /// 返回值：完整性检查、身份更新事务及同步请求成功返回 Ok(())。
 /// 异常：目标文件已存在、复制/解锁/完整性检查/SQL/同步失败返回 VeilError。
 /// 注意事项：调用方须维持源读租约及文件一致性；目标先 create_new 再复制，失败不自动删目标。副本沿用原内容与密钥，不执行重新加密。
-fn copy_container_database(
+pub(crate) fn copy_container_database(
     source: &crate::storage::container::ContainerDb,
     destination: &std::path::Path,
     identity: &str,
@@ -194,7 +194,7 @@ fn copy_container_database(
 /// 返回值：复制数与事先读取的源长度一致且同步目标成功返回 Ok(())。
 /// 异常：元数据、复制、同步失败或长度不一致返回错误。
 /// 注意事项：直接写目标，已有目标可被覆盖；无暂存发布及失败清理。调用方负责源稳定性，方法不复制 WAL/日志，也不启动 SQLite 备份事务。
-fn copy_database_file(
+pub(crate) fn copy_database_file(
     source: &crate::storage::container::ContainerDb,
     destination: &std::path::Path,
 ) -> Result<(), VeilError> {
@@ -384,7 +384,3 @@ fn verify_container_copy(
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/container/copy_tests.rs"]
-mod database_copy_tests;

@@ -159,7 +159,3 @@ fn token(reader: &mut impl BufRead) -> Result<String> {
     }
     Ok(String::from_utf8(result)?)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/frame_tests.rs"]
-mod tests;

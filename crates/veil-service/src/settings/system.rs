@@ -29,7 +29,3 @@ impl AppStore {
         Ok(self.system(key)?.unwrap_or(serde_json::Value::Null))
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/settings/system_tests.rs"]
-mod tests;

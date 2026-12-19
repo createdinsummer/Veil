@@ -1,7 +1,9 @@
-use super::*;
-use crate::session::stream_import_fixture;
+use crate::session_support::stream_import_fixture;
+use crate::{ServiceError, VeilService};
+use std::path::Path;
 use veil_core::protocol::Phase;
 use veil_protocol::{SessionImportAction, SessionImportResolution};
+
 /// 为交互导出测试启动请求线程，使测试主线程能轮询/决定冲突。
 /// 入参：app（&VeilService）为共享服务；names（`Vec<String>`）为内部选择；destination（&Path）为外部目标。
 /// 返回值：`JoinHandle<Result<(), ServiceError>>`，等待后取得最终请求结果。

@@ -142,7 +142,7 @@ pub fn prompt_new_password_with_env(
 /// 返回值：匹配且非空时返回SecretString。
 /// 异常：不相同为PasswordMismatch；非空服务校验/I/O/协议错误传播。
 /// 注意事项：比较为普通字符串相等，不是密码学验证；不清理借用confirmation的存储，由调用方负责。
-fn validate_password_confirmation(
+pub(crate) fn validate_password_confirmation(
     password: String,
     confirmation: &str,
 ) -> Result<secrecy::SecretString> {
@@ -170,7 +170,3 @@ fn validate_new_password(password: secrecy::SecretString) -> Result<secrecy::Sec
     )?;
     Ok(password)
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/commands_tests.rs"]
-mod tests;

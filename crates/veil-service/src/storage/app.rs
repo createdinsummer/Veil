@@ -67,11 +67,8 @@ pub fn configure_app_data_dir(path: PathBuf) -> Result<()> {
     let _ = veil_core::logging::set_directory(path.join("logs"));
     Ok(())
 }
-/// 功能：按平台和测试约定定位当前应用库、默认空间及生命周期锁的根目录。
-/// 入参：无，优先平台注入，其次 VEIL_APP_DATA_DIR，最后测试专用目录或系统本地数据目录下 Veil。
-/// 返回值：Ok(PathBuf)，平台/环境分支要求绝对路径；单元测试默认进程内共享一个临时根。
-/// 异常：环境注入为相对路径或无法定位系统数据目录返回 InvalidFormat；测试默认临时根创建失败会 panic。
-/// 注意事项：只定位，不创建 app.db 或默认空间；测试根通过静态守卫持有，不能据每次调用推断是新的隔离目录。
+/// 优先使用平台注入的目录，其次读取 VEIL_APP_DATA_DIR，最后定位系统本地数据目录下的 Veil。
+/// 只定位，不创建 app.db 或默认空间。环境变量必须指定绝对路径。
 pub fn app_data_dir() -> Result<PathBuf> {
     // 移动端：使用平台适配层在启动时注入的私有目录。
     if let Some(path) = PLATFORM_DIRECTORY.get() {
@@ -85,11 +82,7 @@ pub fn app_data_dir() -> Result<PathBuf> {
         }
         return Ok(path);
     }
-    // 测试：每个进程一个临时目录，避免测试互相污染。
-    #[cfg(test)]
-    return test_support::app_data_dir();
     // 桌面端与 CLI：系统数据目录下的 Veil 子目录（两者必须一致）。
-    #[cfg(not(test))]
     dirs::data_local_dir()
         .map(|p| p.join("Veil"))
         .ok_or_else(|| invalid("无法定位应用数据目录"))
@@ -154,7 +147,11 @@ pub struct RecentContainer {
 /// 返回值：旧/新路径均符合已知沙盒布局且沙盒 UUID 不同时返回 Some(PathBuf)，目标为 current_root/spaces/space_id；其他情况 None。
 /// 异常：不访问文件系统、不返回 Result，路径结构、UUID 或 UTF-8 检查失败均用 None 表示。
 /// 注意事项：只推导候选，不证明路径存在或内容属于此空间；实际存在性检查和数据库重绑由 rebind_ios_sandbox_spaces 负责。
-fn ios_relocated_space_path(old: &Path, current_root: &Path, space_id: &str) -> Option<PathBuf> {
+pub(crate) fn ios_relocated_space_path(
+    old: &Path,
+    current_root: &Path,
+    space_id: &str,
+) -> Option<PathBuf> {
     // 空间 ID 必须是 UUID，避免把任意路径重绑。
     if !veil_core::metadata::is_uuid_v4(space_id) {
         return None;
@@ -1041,11 +1038,3 @@ fn validate_record<T: Serialize>(kind: &str, key: &str, value: &T) -> Result<()>
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/storage/app_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../../tests/unit/storage/app_test_support.rs"]
-mod test_support;

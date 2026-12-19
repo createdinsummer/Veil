@@ -6,6 +6,10 @@ edition.workspace = true # 从工作空间继承edition
 version.workspace = true # 从工作空间继承version
 rust-version = "1.89" # 标准库文件锁接口所需的最低 Rust 版本
 
+# tests/unit.rs 已经以测试模式编译库源码，跳过空的库测试目标。
+[lib]
+test = false
+
 # fault-injection 暴露测试故障钩子；默认不开启，不在此定义运行时故障行为。
 [features]
 fault-injection = []

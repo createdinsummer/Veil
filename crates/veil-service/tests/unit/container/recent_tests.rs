@@ -1,7 +1,9 @@
-use super::*;
+use crate::container::recent::*;
+use crate::storage::app::AppStore;
+
 #[test]
 fn empty_then_newest_six_with_stable_ties() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tempdir();
     let store = AppStore::open(dir.path()).unwrap();
     assert!(read(&store).unwrap().is_empty());
     for key in ["h", "b", "d", "a", "c", "g", "e", "f"] {

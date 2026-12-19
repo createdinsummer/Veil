@@ -1,9 +1,10 @@
-use super::*;
 use crate::storage::id;
+use crate::storage::locks::{LockManager, LockMode};
+use std::fs;
 
 #[test]
 fn reclaim_only_replaced_ciphers_without_references_or_live_leases() {
-    let (_root, manager, _service, _source) = crate::session::stream_import_fixture();
+    let (_root, manager, _service, _source) = crate::session_support::stream_import_fixture();
     let db = manager.open_db("password").unwrap();
     let node = db.resolve("file").unwrap().unwrap();
     let current = node.cipher().unwrap();

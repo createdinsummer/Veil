@@ -1,4 +1,6 @@
-use super::*;
+use crate::storage::container;
+use crate::veil_ops::{AddFileSpec, VeilManager};
+
 #[test]
 /// 验证批量路径查找能分别标识精确命中、缺失路径和被文件节点阻断的子路径。
 /// 入参：无；由 Rust 测试运行器调用，场景数据在测试体内准备。
@@ -8,7 +10,7 @@ use super::*;
 fn batch_lookup_covers_exact_missing_and_blocked_paths() {
     #[cfg(debug_assertions)]
     veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let manager = VeilManager::new(root.path().join("container"));
     manager.init_veil("test", "password").unwrap();
     let source = root.path().join("source");

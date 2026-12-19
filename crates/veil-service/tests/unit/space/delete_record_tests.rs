@@ -1,7 +1,9 @@
-use super::*;
+use crate::space::delete_record::*;
+use crate::storage::app::AppStore;
+
 #[test]
 fn accessible_directory_is_protected_and_offline_copy_survives() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let mut store = AppStore::open(&root.path().join("app")).unwrap();
     let dir = root.path().join("bound");
     let id = store.create_space("bound", Some(&dir), false).unwrap().id;

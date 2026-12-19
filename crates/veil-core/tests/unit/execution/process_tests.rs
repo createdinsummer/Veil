@@ -1,4 +1,4 @@
-use super::*;
+use crate::execution::process::*;
 
 /// 验证 /proc stat 解析能处理进程名中的空格与括号，并正确取出状态与启动时间。
 #[test]

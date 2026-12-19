@@ -22,7 +22,7 @@ pub fn execute(
 /// 返回值：空间登记成功返回 Ok(())。
 /// 异常：名称无效或重名、路径非绝对/非目录/被占用、文件系统或数据库失败返回 VeilError。
 /// 注意事项：名称按原文保存和查重，不自动 trim；已存在路径先 canonicalize 查重，最终路径约束由存储层执行。目录创建和登记并非跨资源原子事务。
-fn register(
+pub(crate) fn register(
     name: &str,
     path: Option<&Path>,
     open: impl FnOnce() -> Result<AppStore, VeilError>,
@@ -63,7 +63,3 @@ fn register(
     store.create_space(name, path, false)?;
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/space/create_tests.rs"]
-mod tests;

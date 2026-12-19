@@ -1,4 +1,5 @@
-use super::*;
+use crate::progress::*;
+use crate::protocol::{Operation, Phase};
 
 #[test]
 /// 验证文件扫描持续发现新文件时总数会上升，但已完成数量不会被重置。

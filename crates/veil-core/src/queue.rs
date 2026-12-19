@@ -1747,11 +1747,3 @@ impl<T> Receiver<T> {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/queue_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/unit/queue_listener_tests.rs"]
-mod listener_tests;

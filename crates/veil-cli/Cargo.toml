@@ -6,6 +6,10 @@ name = "veil-cli"
 version.workspace = true
 edition.workspace = true
 
+# tests/unit.rs 已经以测试模式编译库源码，跳过空的库测试目标。
+[lib]
+test = false
+
 # 声明二进制目标：可执行文件叫 veil，入口源码为 src/main.rs。
 [[bin]]
 name = "veil"

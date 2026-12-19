@@ -499,7 +499,7 @@ pub fn publish_staged_file(source: &Path, destination: &Path) -> io::Result<()> 
 /// 返回值：复制同步成功且源删除成功时为 Ok(())。
 /// 异常：复制、同步或源删除失败返回 io::Error；取消时尽力删除部分目标。
 /// 注意事项：目标完整后删除源仍可能失败；错误不代表没有发布数据，不能盲目覆盖重试。
-fn copy_staged_file(source: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn copy_staged_file(source: &Path, destination: &Path) -> io::Result<()> {
     copy_file_new_impl(source, destination, false, true)?;
     fs::remove_file(source)
 }
@@ -569,11 +569,3 @@ fn copy_file_new_impl(
     sync_file(&output)?;
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/fsutil_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/unit/fsutil_exclusive_publish_tests.rs"]
-mod exclusive_publish_tests;

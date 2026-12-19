@@ -1,6 +1,7 @@
-use super::*;
+use crate::transfer::queue::ConflictQueue;
 use crate::transfer::queue::{ConflictView, Waiting};
 use SessionImportAction::{Overwrite, Skip};
+use veil_protocol::{SessionImportAction, SessionImportResolution};
 
 #[test]
 fn invalid_decisions_preserve_the_entire_displayed_batch() {

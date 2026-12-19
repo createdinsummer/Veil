@@ -1,7 +1,9 @@
-use super::*;
+use crate::space::delete::*;
+use crate::storage::app::AppStore;
+
 #[test]
 fn refuses_database_ancestor_and_reports_irreversible_registration_failure() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let mut store = AppStore::open(&root.path().join("app")).unwrap();
     let danger = store
         .create_space("danger", Some(root.path()), false)

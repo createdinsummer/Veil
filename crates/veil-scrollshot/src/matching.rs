@@ -308,7 +308,3 @@ pub(crate) fn probe_has_motion(before: &RgbFrame, after: &RgbFrame) -> bool {
     }
     difference as f64 / count.max(1) as f64 > 1.0
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/matching_tests.rs"]
-mod tests;

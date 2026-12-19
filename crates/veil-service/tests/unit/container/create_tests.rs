@@ -1,5 +1,6 @@
-use super::*;
-use crate::{ServiceError, VeilService};
+use crate::ServiceError;
+use crate::container::create::*;
+use crate::workflow::WorkflowError;
 
 #[test]
 /// 验证创建计划会校验专用空间目录，并在实际提交前重新检查目标条件。
@@ -8,12 +9,12 @@ use crate::{ServiceError, VeilService};
 /// 异常：测试准备、业务调用或断言中的 panic 会使测试失败，不作为生产错误返回。
 /// 注意事项：本方法仅验证注释所述场景；涉及的环境和资源按测试体中的方式初始化与清理。
 fn create_requests_validate_and_recheck_dedicated_directory() {
-    let temporary = tempfile::TempDir::new().unwrap();
+    let temporary = crate::tempdir();
     let work = temporary.path().join("dedicated");
     std::fs::create_dir(&work).unwrap();
     let link = temporary.path().join("test.veil-link");
     let link_text = link.to_str().unwrap();
-    let service = VeilService::default();
+    let service = crate::VeilService::default();
     let options = || CreateOptions {
         target: "test",
         link_output: Some(link_text),

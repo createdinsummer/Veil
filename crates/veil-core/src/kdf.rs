@@ -157,7 +157,3 @@ pub(crate) fn runtime_params() -> Argon2Params {
 pub fn enable_fast_test_kdf() {
     FAST_TEST_KDF.store(true, Ordering::Relaxed);
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/kdf_tests.rs"]
-mod tests;

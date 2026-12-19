@@ -388,7 +388,3 @@ pub(crate) fn unpack_registered(
     config.register_link_at(expected_id, name, veil_dir, link_path)?;
     Ok(metadata.files.len())
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/package/unpack_tests.rs"]
-mod tests;

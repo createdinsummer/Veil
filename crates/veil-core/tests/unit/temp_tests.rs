@@ -1,4 +1,6 @@
-use super::*;
+use crate::temp::*;
+use std::io;
+use std::io::Read;
 
 #[test]
 /// 验证解密写入的临时明文过程中读取失败时，部分文件会被自动清理。

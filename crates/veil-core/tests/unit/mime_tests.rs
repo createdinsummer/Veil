@@ -1,6 +1,6 @@
 //! MIME 扩展名映射的单元测试。
 
-use super::*;
+use crate::mime::*;
 
 /// 验证常见扩展名的大小写和多级路径处理。
 #[test]

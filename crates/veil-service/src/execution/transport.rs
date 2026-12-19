@@ -18,9 +18,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 // 协议版本：请求与响应必须一致，否则拒绝。
-const PROTOCOL_VERSION: u32 = 1;
+pub(crate) const PROTOCOL_VERSION: u32 = 1;
 // 单条报文上限 16 KiB：查询请求与响应都很小，限制长度防滥用。
-const MAX_MESSAGE: usize = 16 * 1024;
+pub(crate) const MAX_MESSAGE: usize = 16 * 1024;
 // 单连接读写共用 250ms 预算；串行监听仍可能被连续慢连接拖延。
 const SERVER_REQUEST_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -229,7 +229,7 @@ fn same_capability(actual: &str, expected: &str) -> bool {
 /// 返回值：认证且响应版本/进程匹配时返回其 Liveness，可能为 Unknown。
 /// 异常：非 IPv4 回环、端口为 0、进程不匹配或时间溢出返回 InvalidInput；超时、连接、传输和响应解析失败返回 io::Error。
 /// 注意事项：本层保留错误，上层 check_owner 才将错误折算为 Unknown；查询结果不是未来持续存活的保证。
-pub(super) fn query(
+pub(crate) fn query(
     endpoint: &ExecutionEndpoint,
     owner: &ExecutionOwner,
     timeout: Duration,
@@ -332,7 +332,10 @@ fn write_bytes(stream: &mut TcpStream, mut bytes: &[u8], deadline: Instant) -> i
 /// 返回值：完整帧可解析时返回 T。
 /// 异常：长度为零或超过 16KiB、JSON 无法解析返回 InvalidData；读取/超时错误直接传播。
 /// 注意事项：先校验四字节大端长度再分配正文，认证检查在调用方完成，解析成功本身不代表可信。
-fn receive<T: DeserializeOwned>(stream: &mut TcpStream, deadline: Instant) -> io::Result<T> {
+pub(crate) fn receive<T: DeserializeOwned>(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> io::Result<T> {
     // 先读长度前缀。
     let mut prefix = [0; 4];
     read_bytes(stream, &mut prefix, deadline)?;
@@ -367,7 +370,3 @@ fn send<T: Serialize>(stream: &mut TcpStream, value: &T, deadline: Instant) -> i
     write_bytes(stream, &(body.len() as u32).to_be_bytes(), deadline)?;
     write_bytes(stream, &body, deadline)
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/execution/transport_tests.rs"]
-mod tests;

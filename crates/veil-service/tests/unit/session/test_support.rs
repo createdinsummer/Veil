@@ -1,9 +1,21 @@
 //! 会话测试用的夹具：真实容器、已解锁服务和可复用的定位句柄。
 
-use super::*;
 use crate::commands::ContainerHandle;
 use crate::config::ResolvedVeil;
+use crate::session::*;
 use crate::veil_ops::VeilManager;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use zeroize::Zeroizing;
+
+impl VeilService {
+    pub(crate) fn fixture(session: Arc<Session>) -> Self {
+        let pool = SessionPool::default();
+        let token = pool.insert(session, Duration::ZERO).unwrap();
+        pool.get(&token).unwrap()
+    }
+}
 
 /// 为会话传输测试创建真实容器、已打开服务状态和原始来源文件。
 /// 入参：无。
@@ -13,7 +25,7 @@ use crate::veil_ops::VeilManager;
 pub(crate) fn stream_import_fixture() -> (tempfile::TempDir, VeilManager, VeilService, PathBuf) {
     #[cfg(debug_assertions)]
     veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::TempDir::new().unwrap();
+    let root = crate::tempdir();
     let path = root.path().join("container");
     let manager = VeilManager::new(path.clone());
     let metadata = manager.init_veil("test", "password").unwrap();
@@ -36,7 +48,7 @@ pub(crate) fn stream_import_fixture() -> (tempfile::TempDir, VeilManager, VeilSe
 /// 注意事项：开启进程级快速测试 KDF，须保留 TempDir；本夹具不创建额外来源文件，由具体测试写入。
 pub(crate) fn streaming_fixture() -> (tempfile::TempDir, VeilManager, ContainerHandle) {
     veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let directory = root.path().join("container");
     let manager = VeilManager::new(directory.clone());
     let metadata = manager.init_veil("test", "password").unwrap();

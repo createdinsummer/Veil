@@ -117,7 +117,7 @@ pub fn decrypt_to_temp<R: Read>(virtual_path: &str, mut reader: R) -> io::Result
 /// 返回值：PathBuf；Linux 的 /dev/shm 存在且为目录时优先使用，否则返回系统临时目录。
 /// 异常：不返回 Result，不检测选中目录是否可写或空间是否足够。
 /// 注意事项：只检查目录形状，不验证挂载类型；内存文件系统也可能使用交换空间，不能承诺明文绝不落盘。
-fn preferred_temp_dir() -> PathBuf {
+pub(crate) fn preferred_temp_dir() -> PathBuf {
     #[cfg(target_os = "linux")]
     {
         // /dev/shm 通常是内存盘，能降低明文落到持久化介质的概率。
@@ -214,7 +214,3 @@ fn unique_temp_name(virtual_path: &str) -> String {
         .unwrap_or("bin");
     format!("veil_{}_{}.{}", std::process::id(), n, ext)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/temp_tests.rs"]
-mod tests;

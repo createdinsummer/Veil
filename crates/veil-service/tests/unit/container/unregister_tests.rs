@@ -1,8 +1,8 @@
-use super::*;
+use crate::storage::app::AppStore;
 
 #[test]
 fn unregister_is_idempotent_and_preserves_identity_and_disk_contents() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tempdir();
     let mut store = AppStore::open(root.path()).unwrap();
     let space = store.default_space().unwrap();
     let id = veil_core::metadata::generate_veil_id();

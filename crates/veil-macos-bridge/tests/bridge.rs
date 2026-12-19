@@ -1,12 +1,12 @@
-use super::*;
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
     net::TcpStream,
     path::Path,
-    slice,
+    ptr, slice,
     time::{Duration, Instant},
 };
+use veil_macos_bridge::*;
 use veil_protocol::params::*;
 
 #[derive(serde::Deserialize)]
@@ -51,7 +51,7 @@ fn rejects_missing_server_handle() {
 fn native_workflow() {
     let root = tempfile::TempDir::new().unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "tests::native_worker", "--nocapture"])
+        .args(["--exact", "native_worker", "--nocapture"])
         .env("VEIL_APP_DATA_DIR", root.path().join("app"))
         .env("VEIL_NATIVE_TEST_ROOT", root.path())
         .output()
@@ -62,6 +62,8 @@ fn native_workflow() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    // --exact 没有匹配到用例时也会返回成功，核对工作进程实际生成的备份。
+    assert!(root.path().join("备份.veil").is_file());
 }
 
 /// 原生链路端到端测试（子进程运行）：覆盖 建空间→建容器→导入冲突→

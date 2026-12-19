@@ -29,7 +29,7 @@ pub(crate) struct DirectoryCache {
     // 文件系统目录缓存：键是调用方传入的已确认存在的路径及其祖先，值是空占位；
     // 不主动转换为绝对路径，不同写法的同一目录可能分别占用缓存项。
     // 任务内多线程共用一把互斥锁串行化「检查-创建-记录」。
-    filesystem: Mutex<HashMap<PathBuf, ()>>,
+    pub(crate) filesystem: Mutex<HashMap<PathBuf, ()>>,
 }
 impl DirectoryCache {
     /// 确保一个本地输出目录已建立，并在本任务内复用检查结果。
@@ -55,7 +55,3 @@ impl DirectoryCache {
         Ok(())
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/directory_cache_tests.rs"]
-mod tests;

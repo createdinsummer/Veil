@@ -1,4 +1,7 @@
-use super::*;
+use crate::ServiceError;
+use crate::veil_ops::VeilManager;
+use std::path::{Path, PathBuf};
+
 #[test]
 /// 验证 在测试容器上创建并取得生命周期锁，再打开会话供后续锁语义断言。
 /// 入参：无；由 Rust 测试运行器调用，场景数据在测试体内准备。
@@ -8,7 +11,7 @@ use super::*;
 fn create_lock_and_open_container() {
     #[cfg(debug_assertions)]
     veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::TempDir::new().unwrap();
+    let root = crate::tempdir();
     let pool = crate::SessionPool::default();
     let (token, created) = pool
         .create_in_parent(

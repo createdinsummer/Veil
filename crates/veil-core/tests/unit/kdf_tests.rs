@@ -1,6 +1,6 @@
 //! Argon2id 参数常量的单元测试。
 
-use super::*;
+use crate::kdf::*;
 
 /// 验证标准 Argon2id 参数保持预期常量。
 #[test]

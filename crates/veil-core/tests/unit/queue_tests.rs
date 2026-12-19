@@ -1,7 +1,9 @@
 //! 队列核心行为的单元测试：接口一致性、FIFO、容量等待、关闭排空、
 //! 批量原子性、取消与超时、多生产者/多消费者并发等。
 
-use super::*;
+use crate::queue::*;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 use std::{
     collections::HashSet,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
