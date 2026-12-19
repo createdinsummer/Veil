@@ -80,15 +80,7 @@ fn prompt_password_adaptive(prompt: &str) -> std::io::Result<String> {
 /// 异常：交互I/O失败转CommandError；环境缺失或非Unicode则回退交互，不作为独立错误。
 /// 注意事项：不校验非空或密码正确；参数/环境路径跳过TTY，不移除环境变量。SecretString保护所持副本，不清除命令行或环境原来源。
 ///
-/// # 示例
-/// ```no_run
-/// # fn main() -> veil_cli::error::Result<()> {
-/// # use veil_cli::commands::prompt_password;
-/// let password = prompt_password("请输入密码: ", Some("mypass".to_string()))?;
-/// let password = prompt_password("请输入密码: ", None)?; // 环境变量或交互式
-/// # Ok(())
-/// # }
-/// ```
+#[doc = include_str!("../../tests/doc/prompt_password.md")]
 pub fn prompt_password(
     prompt: &str,
     password_arg: Option<String>,
@@ -114,15 +106,7 @@ pub fn prompt_password(
 /// 异常：空密码、确认不一致、I/O/服务校验或协议错误返回CommandError。
 /// 注意事项：参数和环境路径跳过二次确认；交互读两次。当前只验证非空，无强度规则。
 ///
-/// # 示例
-/// ```no_run
-/// # fn main() -> veil_cli::error::Result<()> {
-/// # use veil_cli::commands::prompt_new_password;
-/// let password = prompt_new_password(Some("mypass".to_string()))?;
-/// let password = prompt_new_password(None)?; // 环境变量或交互式确认
-/// # Ok(())
-/// # }
-/// ```
+#[doc = include_str!("../../tests/doc/prompt_new_password.md")]
 pub fn prompt_new_password(password_arg: Option<String>) -> Result<secrecy::SecretString> {
     prompt_new_password_with_env(password_arg, "VEIL_PASSWORD")
 }
@@ -188,5 +172,5 @@ fn validate_new_password(password: secrecy::SecretString) -> Result<secrecy::Sec
 }
 
 #[cfg(test)]
-#[path = "../tests/commands/tests.rs"]
+#[path = "../../tests/unit/commands_tests.rs"]
 mod tests;

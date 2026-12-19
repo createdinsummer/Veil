@@ -145,5 +145,5 @@ pub unsafe extern "C" fn veil_buffer_free(buffer: VeilBuffer) {
 }
 
 #[cfg(test)]
-#[path = "tests/lib/tests.rs"]
+#[path = "../tests/unit/bridge_tests.rs"]
 mod tests;

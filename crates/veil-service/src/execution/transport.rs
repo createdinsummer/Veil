@@ -369,5 +369,5 @@ fn send<T: Serialize>(stream: &mut TcpStream, value: &T, deadline: Instant) -> i
 }
 
 #[cfg(test)]
-#[path = "../tests/execution/transport/tests.rs"]
+#[path = "../../tests/unit/execution/transport_tests.rs"]
 mod tests;

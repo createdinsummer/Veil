@@ -172,5 +172,5 @@ pub fn veil_name_with_suffix(veil_name: &str, creation_time: &str) -> String {
 }
 
 #[cfg(test)]
-#[path = "tests/work/tests.rs"]
+#[path = "../tests/unit/work_tests.rs"]
 mod tests;

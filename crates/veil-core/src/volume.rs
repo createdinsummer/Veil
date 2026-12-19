@@ -305,5 +305,5 @@ fn is_external_mount(root: &Path) -> bool {
 }
 
 #[cfg(test)]
-#[path = "tests/volume/tests.rs"]
+#[path = "../tests/unit/volume_tests.rs"]
 mod tests;

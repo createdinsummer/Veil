@@ -120,5 +120,5 @@ pub fn compare_version_history(
 }
 
 #[cfg(test)]
-#[path = "tests/version/tests.rs"]
+#[path = "../tests/unit/version_tests.rs"]
 mod tests;

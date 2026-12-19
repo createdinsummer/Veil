@@ -182,5 +182,5 @@ fn input_value(value: &Value) -> CstInputValue {
 }
 
 #[cfg(test)]
-#[path = "tests/jsonc/tests.rs"]
+#[path = "../tests/unit/jsonc_tests.rs"]
 mod tests;

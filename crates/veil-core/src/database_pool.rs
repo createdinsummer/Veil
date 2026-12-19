@@ -637,5 +637,5 @@ fn invalidate_matching(matches: impl Fn(&PoolKey) -> bool) {
 }
 
 #[cfg(test)]
-#[path = "tests/database_pool/tests.rs"]
+#[path = "../tests/unit/database_pool_tests.rs"]
 mod tests;

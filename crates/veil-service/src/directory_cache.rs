@@ -57,5 +57,5 @@ impl DirectoryCache {
 }
 
 #[cfg(test)]
-#[path = "tests/directory_cache/tests.rs"]
+#[path = "../tests/unit/directory_cache_tests.rs"]
 mod tests;

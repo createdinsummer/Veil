@@ -940,5 +940,5 @@ pub(crate) fn run_mapped(
 }
 
 #[cfg(test)]
-#[path = "tests/import_pipeline/tests.rs"]
+#[path = "../tests/unit/import_pipeline_tests.rs"]
 mod tests;

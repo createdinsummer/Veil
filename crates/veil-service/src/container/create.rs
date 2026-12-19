@@ -394,10 +394,6 @@ pub(crate) fn in_parent(
     Ok((snapshot, view))
 }
 
-#[cfg(test)]
-#[path = "../tests/container/create/tests.rs"]
-mod tests;
-
 use crate::error::Result as CoreResult;
 use crate::metadata::MetaData;
 use crate::storage::container::ContainerDb;
@@ -434,5 +430,9 @@ impl VeilManager {
 }
 
 #[cfg(test)]
-#[path = "../tests/container/create/session_tests.rs"]
+#[path = "../../tests/unit/container/create_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/container/create_session_tests.rs"]
 mod session_tests;

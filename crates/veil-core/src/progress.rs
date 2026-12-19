@@ -202,8 +202,11 @@ impl Progress {
     /// 异常：锁中毒时恢复快照，不返回错误。
     /// 注意事项：这里只更新展示状态，不等待工作线程、提交数据库或释放其他资源。
     pub fn finish(&self, success: bool) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).phase =
-            if success { Phase::Completed } else { Phase::Failed };
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).phase = if success {
+            Phase::Completed
+        } else {
+            Phase::Failed
+        };
     }
     /// 只接受仍可安全中止的文件导入或文件导出任务。
     ///
@@ -609,5 +612,5 @@ pub fn finalizing() {
 }
 
 #[cfg(test)]
-#[path = "tests/progress/tests.rs"]
+#[path = "../tests/unit/progress_tests.rs"]
 mod tests;

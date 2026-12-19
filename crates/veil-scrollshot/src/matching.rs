@@ -310,5 +310,5 @@ pub(crate) fn probe_has_motion(before: &RgbFrame, after: &RgbFrame) -> bool {
 }
 
 #[cfg(test)]
-#[path = "tests/matching/tests.rs"]
+#[path = "../tests/unit/matching_tests.rs"]
 mod tests;

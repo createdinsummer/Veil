@@ -410,5 +410,5 @@ pub fn session_key(conn: &NativeConnection, password: &str) -> Result<zeroize::Z
 }
 
 #[cfg(test)]
-#[path = "tests/database/tests.rs"]
+#[path = "../tests/unit/database_tests.rs"]
 mod tests;

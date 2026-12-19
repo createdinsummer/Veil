@@ -390,5 +390,5 @@ pub(crate) fn unpack_registered(
 }
 
 #[cfg(test)]
-#[path = "../tests/package/unpack/tests.rs"]
+#[path = "../../tests/unit/package/unpack_tests.rs"]
 mod tests;

@@ -102,5 +102,5 @@ fn remove(
 }
 
 #[cfg(test)]
-#[path = "../tests/space/delete/tests.rs"]
+#[path = "../../tests/unit/space/delete_tests.rs"]
 mod tests;

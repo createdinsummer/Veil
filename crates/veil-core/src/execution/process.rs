@@ -308,5 +308,5 @@ fn observe(_pid: u32) -> Observation {
 }
 
 #[cfg(test)]
-#[path = "../tests/execution/process/tests.rs"]
+#[path = "../../tests/unit/execution/process_tests.rs"]
 mod tests;

@@ -1043,9 +1043,9 @@ fn validate_record<T: Serialize>(kind: &str, key: &str, value: &T) -> Result<()>
 }
 
 #[cfg(test)]
-#[path = "../tests/storage/app/tests.rs"]
+#[path = "../../tests/unit/storage/app_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "../tests/storage/app/test_support.rs"]
+#[path = "../../tests/unit/storage/app_test_support.rs"]
 mod test_support;

@@ -89,5 +89,5 @@ impl Phase {
 }
 
 #[cfg(test)]
-#[path = "../tests/protocol/phase/tests.rs"]
+#[path = "../../tests/unit/protocol/phase_tests.rs"]
 mod tests;

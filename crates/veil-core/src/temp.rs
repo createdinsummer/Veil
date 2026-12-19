@@ -216,5 +216,5 @@ fn unique_temp_name(virtual_path: &str) -> String {
 }
 
 #[cfg(test)]
-#[path = "tests/temp/tests.rs"]
+#[path = "../tests/unit/temp_tests.rs"]
 mod tests;

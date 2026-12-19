@@ -120,5 +120,5 @@ impl VeilManager {
 }
 
 #[cfg(test)]
-#[path = "../tests/file/preview/session_tests.rs"]
+#[path = "../../tests/unit/file/preview_session_tests.rs"]
 mod session_tests;

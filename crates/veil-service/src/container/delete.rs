@@ -156,7 +156,6 @@ fn check_container_delete_registration(
     Ok(())
 }
 
-/// 容器删除流程的测试模块（生命周期锁、失败回滚行为）。
 #[cfg(test)]
-#[path = "../tests/container/delete/container_delete_tests.rs"]
+#[path = "../../tests/unit/container/delete_tests.rs"]
 mod container_delete_tests;

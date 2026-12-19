@@ -170,5 +170,5 @@ pub use crate::{
 };
 
 #[cfg(test)]
-#[path = "tests/workflow/tests.rs"]
+#[path = "../tests/unit/workflow_tests.rs"]
 mod tests;

@@ -227,16 +227,7 @@ fn get_display_encoding_impl() -> DisplayEncoding {
 /// 异常：无Result错误返回，转换不支持/失败通过回退处理。
 /// 注意事项：每次检测当前代码页；不是write_stdout自动步骤。不能据返回字节证明所有字符可表示，旧代码页可能用替代字符。
 ///
-/// # 示例
-/// ```no_run
-/// # use std::io::Write;
-/// # use veil_cli::output_encoding::encode_for_display;
-/// # fn main() -> std::io::Result<()> {
-/// let bytes = encode_for_display("请输入密码: ");
-/// std::io::stdout().write_all(&bytes)?;
-/// # Ok(())
-/// # }
-/// ```
+#[doc = include_str!("../tests/doc/encode_for_display.md")]
 pub fn encode_for_display(utf8_str: &str) -> Vec<u8> {
     // 每次读取当前控制台代码页，不缓存；同一进程期间也可能被外部切换。
     let encoding = get_display_encoding();
@@ -347,7 +338,6 @@ fn convert_utf8_to_encoding(utf8_str: &str, _encoding: DisplayEncoding) -> Vec<u
     utf8_str.as_bytes().to_vec()
 }
 
-/// 显示编码检测和转换的单元测试。
 #[cfg(test)]
-#[path = "tests/output_encoding/tests.rs"]
+#[path = "../tests/unit/output_encoding_tests.rs"]
 mod tests;

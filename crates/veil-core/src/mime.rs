@@ -25,7 +25,7 @@ use std::path::Path;
 pub fn guess_mime(path: &str) -> Option<String> {
     // 取最后扩展名并做 ASCII 小写化；无扩展名时提前 None。to_str 分支保留通用路径接口形式，输入已由 &str 保证 UTF-8。
     let ext = Path::new(path) // 获取路径对象
-        .extension()// 获取扩展名
+        .extension() // 获取扩展名
         .and_then(|e| e.to_str())? // 转换为字符串
         .to_ascii_lowercase(); // 转换为小写
 
@@ -64,7 +64,6 @@ pub fn guess_mime(path: &str) -> Option<String> {
     Some(mime.to_owned())
 }
 
-/// MIME 扩展名映射的单元测试。
 #[cfg(test)]
-#[path = "tests/mime/tests.rs"]
+#[path = "../tests/unit/mime_tests.rs"]
 mod tests;

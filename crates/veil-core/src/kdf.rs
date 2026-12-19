@@ -158,7 +158,6 @@ pub fn enable_fast_test_kdf() {
     FAST_TEST_KDF.store(true, Ordering::Relaxed);
 }
 
-/// Argon2id 参数常量的单元测试。
 #[cfg(test)]
-#[path = "tests/kdf/tests.rs"]
+#[path = "../tests/unit/kdf_tests.rs"]
 mod tests;

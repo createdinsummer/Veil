@@ -292,7 +292,7 @@ fn overlapping_container(
 }
 
 #[cfg(test)]
-#[path = "../tests/session/test_support.rs"]
+#[path = "../../tests/unit/session/test_support.rs"]
 mod test_support;
 
 #[cfg(test)]

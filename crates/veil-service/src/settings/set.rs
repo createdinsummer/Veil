@@ -139,5 +139,5 @@ fn valid_bundle_id(bundle_id: &str) -> bool {
 }
 
 #[cfg(test)]
-#[path = "../tests/settings/set/tests.rs"]
+#[path = "../../tests/unit/settings/set_tests.rs"]
 mod tests;

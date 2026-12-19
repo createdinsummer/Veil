@@ -65,5 +65,5 @@ fn register(
 }
 
 #[cfg(test)]
-#[path = "../tests/space/create/tests.rs"]
+#[path = "../../tests/unit/space/create_tests.rs"]
 mod tests;

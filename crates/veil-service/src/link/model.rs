@@ -169,5 +169,5 @@ fn default_version() -> String {
 }
 
 #[cfg(test)]
-#[path = "../tests/link/model/tests.rs"]
+#[path = "../../tests/unit/link/model_tests.rs"]
 mod tests;

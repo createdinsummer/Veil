@@ -490,5 +490,5 @@ impl<T: Clone + Send + Sync + 'static> SessionPool<T> {
 }
 
 #[cfg(test)]
-#[path = "../tests/session/pool/tests.rs"]
+#[path = "../../tests/unit/session/pool_tests.rs"]
 mod tests;

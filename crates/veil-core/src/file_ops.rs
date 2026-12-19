@@ -977,5 +977,5 @@ pub fn plaintext_digest(
 }
 
 #[cfg(test)]
-#[path = "tests/file_ops/tests.rs"]
+#[path = "../tests/unit/file_ops_tests.rs"]
 mod tests;

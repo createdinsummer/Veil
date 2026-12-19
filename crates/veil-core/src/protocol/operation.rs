@@ -66,5 +66,5 @@ impl Operation {
 }
 
 #[cfg(test)]
-#[path = "../tests/protocol/operation/tests.rs"]
+#[path = "../../tests/unit/protocol/operation_tests.rs"]
 mod tests;

@@ -42,5 +42,5 @@ impl AppStore {
 }
 
 #[cfg(test)]
-#[path = "../tests/container/unregister/tests.rs"]
+#[path = "../../tests/unit/container/unregister_tests.rs"]
 mod tests;

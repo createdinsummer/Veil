@@ -13,5 +13,5 @@ fn read(store: &AppStore) -> Result<Vec<RecentContainer>, ServiceError> {
 }
 
 #[cfg(test)]
-#[path = "../tests/container/recent/tests.rs"]
+#[path = "../../tests/unit/container/recent_tests.rs"]
 mod tests;

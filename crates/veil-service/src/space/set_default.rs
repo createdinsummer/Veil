@@ -37,5 +37,5 @@ impl AppStore {
 }
 
 #[cfg(test)]
-#[path = "../tests/space/set_default/tests.rs"]
+#[path = "../../tests/unit/space/set_default_tests.rs"]
 mod tests;

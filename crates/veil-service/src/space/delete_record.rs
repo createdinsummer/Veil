@@ -57,5 +57,5 @@ fn remove(store: &mut AppStore, identity: &str) -> Result<(), VeilError> {
 }
 
 #[cfg(test)]
-#[path = "../tests/space/delete_record/tests.rs"]
+#[path = "../../tests/unit/space/delete_record_tests.rs"]
 mod tests;

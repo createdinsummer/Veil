@@ -120,6 +120,18 @@ iOS 客户端位于 `apps/veil-ios`，需要 Xcode、XcodeGen 和 Rust 的 iOS �
 | `apps/veil-ios` | SwiftUI iOS 客户端和 XcodeGen 工程定义 |
 | `ui` | 可交互 HTML/CSS 设计稿、JSON 设计参数、SVG 素材及页面截图 |
 
+### 测试目录
+
+各 Rust crate 的测试统一放在自己的 `tests/` 中。按功能查找单元测试时，可从 `src/` 下的模块名定位到 `tests/unit/` 下的同名测试。例如，`veil-service/src/session/pool.rs` 对应 [pool_tests.rs](crates/veil-service/tests/unit/session/pool_tests.rs)。
+
+| 目录 | 内容 |
+| --- | --- |
+| `tests/unit/` | 单元测试和专用辅助代码。通过 `#[cfg(test)]` 和 `#[path]` 接入原模块，可以直接验证私有实现 |
+| `tests/*.rs` | Cargo 自动发现的集成测试，共用辅助代码放在 `tests/common/` |
+| `tests/doc/` | CLI 的可编译文档示例，由 `cargo test --doc` 验证 |
+
+在仓库根目录运行 `cargo test -p veil-service` 可执行该 crate 的测试。只验证会话池时可运行 `cargo test -p veil-service --lib session::pool::tests`。
+
 ## 许可证
 
 项目按 Apache License 2.0 发布，具体条款见仓库根目录的 `LICENSE` 文件。

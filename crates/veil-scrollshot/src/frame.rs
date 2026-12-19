@@ -161,5 +161,5 @@ fn token(reader: &mut impl BufRead) -> Result<String> {
 }
 
 #[cfg(test)]
-#[path = "tests/frame/tests.rs"]
+#[path = "../tests/unit/frame_tests.rs"]
 mod tests;

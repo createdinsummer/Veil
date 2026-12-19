@@ -2544,19 +2544,18 @@ fn log_commit_confirmation(directory: &Path, files: usize, confirmed: bool) {
     );
 }
 
-/// CancelledFiles 守卫的单元测试模块。
 #[cfg(test)]
-#[path = "../tests/file/import/cancellation_tests.rs"]
+#[path = "../../tests/unit/file/import_cancellation_tests.rs"]
 mod cancellation_tests;
 
 #[cfg(test)]
-#[path = "../tests/file/import/command_tests.rs"]
+#[path = "../../tests/unit/file/import_command_tests.rs"]
 mod command_tests;
 
 #[cfg(test)]
-#[path = "../tests/file/import/session_tests.rs"]
+#[path = "../../tests/unit/file/import_session_tests.rs"]
 mod session_tests;
 
 #[cfg(test)]
-#[path = "../tests/file/import/test_support.rs"]
+#[path = "../../tests/unit/file/import_test_support.rs"]
 mod test_support;

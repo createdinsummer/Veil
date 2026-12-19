@@ -385,7 +385,6 @@ fn verify_container_copy(
     Ok(())
 }
 
-/// 数据库文件复制与容器删除流程的测试模块。
 #[cfg(test)]
-#[path = "../tests/container/copy/database_copy_tests.rs"]
+#[path = "../../tests/unit/container/copy_tests.rs"]
 mod database_copy_tests;

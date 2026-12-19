@@ -277,7 +277,7 @@ impl<T> Receiver<T> {
                         deadline = Some(Instant::now() + policy.interval);
                     }
                     // 逐条计算业务权重并并入尾批；取出条数按剩余预算估计，
-            // 单条权重大于 1 时累计权重可能超过 limit，预算并不是拆分消息的硬上限。
+                    // 单条权重大于 1 时累计权重可能超过 limit，预算并不是拆分消息的硬上限。
                     for item in items {
                         let size = weight(&item);
                         assert!(size > 0, "消息权重必须大于零");
@@ -1748,14 +1748,10 @@ impl<T> Receiver<T> {
     }
 }
 
-/// 队列核心行为的单元测试：接口一致性、FIFO、容量等待、关闭排空、
-/// 批量原子性、取消与超时、多生产者/多消费者并发等。
 #[cfg(test)]
-#[path = "tests/queue/tests.rs"]
+#[path = "../tests/unit/queue_tests.rs"]
 mod tests;
 
-/// 监听推送（listen_batches）的单元测试：数量阈值、时间阈值、关闭尾批、
-/// 取消不调消费回调、多监听器每条消息只投一次。
 #[cfg(test)]
-#[path = "tests/queue/listener_tests.rs"]
+#[path = "../tests/unit/queue_listener_tests.rs"]
 mod listener_tests;

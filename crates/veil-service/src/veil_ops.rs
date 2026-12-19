@@ -506,5 +506,5 @@ pub(crate) fn fault(stage: &str) {
 }
 
 #[cfg(test)]
-#[path = "tests/veil_ops/tests.rs"]
+#[path = "../tests/unit/veil_ops_reclaim_tests.rs"]
 mod tests;

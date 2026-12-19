@@ -288,9 +288,9 @@ impl VeilManager {
 }
 
 #[cfg(test)]
-#[path = "../tests/file/export/session_tests.rs"]
+#[path = "../../tests/unit/file/export_session_tests.rs"]
 mod session_tests;
 
 #[cfg(test)]
-#[path = "../tests/file/export/command_tests.rs"]
+#[path = "../../tests/unit/file/export_command_tests.rs"]
 mod command_tests;

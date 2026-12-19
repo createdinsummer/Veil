@@ -51,7 +51,8 @@ pub fn sync_file(file: &fs::File) -> io::Result<()> {
             // SAFETY: 文件描述符来自仍然存活的 File，F_FULLFSYNC 不读取额外参数。
             let success = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } == 0;
             #[cfg(any(test, feature = "fault-injection"))]
-            let success = success && !FULLFSYNC_UNSUPPORTED.load(std::sync::atomic::Ordering::Relaxed);
+            let success =
+                success && !FULLFSYNC_UNSUPPORTED.load(std::sync::atomic::Ordering::Relaxed);
             if success {
                 return Ok(());
             }
@@ -348,10 +349,6 @@ pub fn is_internal_temp_name(name: &str) -> bool {
         || name.starts_with(".veil-file-")
 }
 
-#[cfg(test)]
-#[path = "tests/fsutil/tests.rs"]
-mod tests;
-
 /// 原子移动且拒绝覆盖目标，适用于密文发布和容器目录移动。
 ///
 /// 功能：排他重命名——目标已存在（文件或目录）时失败，源保持不动。macOS 用
@@ -573,7 +570,10 @@ fn copy_file_new_impl(
     Ok(())
 }
 
-/// 验证密文暂存发布在取消和目标冲突时保护已有文件与源文件。
 #[cfg(test)]
-#[path = "tests/fsutil/exclusive_publish_tests.rs"]
+#[path = "../tests/unit/fsutil_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/fsutil_exclusive_publish_tests.rs"]
 mod exclusive_publish_tests;
