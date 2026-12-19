@@ -18,18 +18,6 @@ pub use veil_protocol::command::CreatedContainer;
 use zeroize::Zeroizing;
 
 /// 先锁定目标空间，再创建并打开。失败时保留已登记的容器。
-pub fn execute(
-    service: &VeilService,
-    space: String,
-    name: String,
-    password: String,
-) -> std::result::Result<ContainerView, ServiceError> {
-    service.run("CreateInSpace", || {
-        veil_core::logging::remember_sensitive(&password);
-        service.install(|| in_space(space, name, password))
-    })
-}
-
 pub(crate) fn in_space(
     space: String,
     name: String,
@@ -39,19 +27,6 @@ pub(crate) fn in_space(
     let password = Zeroizing::new(password);
     let created = create_container(&space, &name, &password)?;
     super::open::unlock(created.directory.to_string_lossy().into_owned(), password)
-}
-
-/// 旧 Rust 入口按父目录创建并发布新会话，失败可能留下目录。
-pub(crate) fn in_parent(
-    service: &VeilService,
-    parent: String,
-    name: String,
-    password: String,
-) -> std::result::Result<ContainerView, ServiceError> {
-    service.run("CreateContainer", || {
-        veil_core::logging::remember_sensitive(&password);
-        service.install(|| create(parent, name, password))
-    })
 }
 
 use crate::session::{Plan, invalid_plan};
@@ -85,7 +60,7 @@ pub fn commit(
     commit_plan(service, plan, password)
 }
 
-/// 执行已取出的计划，提交前重新检查目标状态。兼容入口复用相同的写入边界。
+/// 执行已取出的计划，提交前重新检查目标状态。
 pub(crate) fn commit_plan(
     service: &VeilService,
     plan: CreatePlan,
@@ -368,7 +343,7 @@ pub(crate) fn commit_create_with_initializer(
 }
 
 /// 在指定父目录创建容器并构造解锁结果。
-fn create(
+pub(crate) fn in_parent(
     parent: String,
     name: String,
     password: String,
@@ -420,70 +395,8 @@ fn create(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{ServiceError, ServiceRequest, ServiceResponse, VeilService};
-
-    #[test]
-    /// 验证创建计划会校验专用空间目录，并在实际提交前重新检查目标条件。
-    /// 入参：无；由 Rust 测试运行器调用，场景数据在测试体内准备。
-    /// 返回值：无；正常执行至末尾表示本场景通过。
-    /// 异常：测试准备、业务调用或断言中的 panic 会使测试失败，不作为生产错误返回。
-    /// 注意事项：本方法仅验证注释所述场景；涉及的环境和资源按测试体中的方式初始化与清理。
-    fn create_requests_validate_and_recheck_dedicated_directory() {
-        let temporary = tempfile::TempDir::new().unwrap();
-        let work = temporary.path().join("dedicated");
-        std::fs::create_dir(&work).unwrap();
-        let link = temporary.path().join("test.veil-link");
-        let link_text = link.to_str().unwrap();
-        let service = VeilService::default();
-        let options = || CreateOptions {
-            target: "test",
-            link_output: Some(link_text),
-            work_name: None,
-            work_root: Some(&work),
-            dedicated: true,
-            portable: false,
-        };
-        let plan = match service
-            .execute(ServiceRequest::PrepareCreate { options: options() })
-            .unwrap()
-        {
-            ServiceResponse::CreatePrepared(plan) => plan,
-            _ => panic!("预期返回创建计划"),
-        };
-        std::fs::write(work.join("existing"), b"keep").unwrap();
-        match service.execute(ServiceRequest::CommitCreate {
-            plan,
-            password: "password",
-        }) {
-            Err(ServiceError::Workflow(WorkflowError::DedicatedNotEmpty(path))) => {
-                assert_eq!(path.canonicalize().unwrap(), work.canonicalize().unwrap())
-            }
-            Err(error) => panic!("错误类型不符：{error:?}"),
-            Ok(_) => panic!("非空专属工作区不应允许创建"),
-        }
-        assert_eq!(std::fs::read(work.join("existing")).unwrap(), b"keep");
-        assert!(!link.exists());
-        assert!(matches!(
-            service.execute(ServiceRequest::PrepareCreate { options: options() }),
-            Err(ServiceError::Workflow(WorkflowError::DedicatedNotEmpty(_)))
-        ));
-        std::fs::remove_file(work.join("existing")).unwrap();
-        let plan = match service
-            .execute(ServiceRequest::PrepareCreate { options: options() })
-            .unwrap()
-        {
-            ServiceResponse::CreatePrepared(plan) => plan,
-            _ => panic!("预期返回创建计划"),
-        };
-        std::fs::write(&link, b"keep link").unwrap();
-        assert!(
-            matches!(service.execute(ServiceRequest::CommitCreate { plan, password: "password" }), Err(ServiceError::Workflow(WorkflowError::LinkExists(path))) if path == link)
-        );
-        assert_eq!(std::fs::read(&link).unwrap(), b"keep link");
-    }
-}
+#[path = "../tests/container/create/tests.rs"]
+mod tests;
 
 use crate::error::Result as CoreResult;
 use crate::metadata::MetaData;
@@ -521,77 +434,5 @@ impl VeilManager {
 }
 
 #[cfg(test)]
-mod session_tests {
-    use super::*;
-    use crate::{ServiceRequest, ServiceResponse};
-    /// 在测试断言中取出容器视图响应，简化创建/刷新调用。
-    /// 入参：response（ServiceResponse）为按值消费的服务结果。
-    /// 返回值：Container变体中的ContainerView。
-    /// 异常：其他变体直接panic，表示测试预期与协议不符。
-    /// 注意事项：仅测试，不提供生产容错转换。
-    fn container(response: ServiceResponse) -> ContainerView {
-        match response {
-            ServiceResponse::Container(view) => view,
-            _ => panic!("预期返回容器"),
-        }
-    }
-
-    #[test]
-    /// 验证 在测试容器上创建并取得生命周期锁，再打开会话供后续锁语义断言。
-    /// 入参：无；由 Rust 测试运行器调用，场景数据在测试体内准备。
-    /// 返回值：无；正常执行至末尾表示本场景通过。
-    /// 异常：测试准备、业务调用或断言中的 panic 会使测试失败，不作为生产错误返回。
-    /// 注意事项：本方法仅验证注释所述场景；涉及的环境和资源按测试体中的方式初始化与清理。
-    fn create_lock_and_open_container() {
-        #[cfg(debug_assertions)]
-        veil_core::kdf::enable_fast_test_kdf();
-        let root = tempfile::TempDir::new().unwrap();
-        let app = VeilService::default();
-        let created = container(
-            app.execute(ServiceRequest::CreateContainer {
-                parent: root.path().display().to_string(),
-                name: "我的容器".into(),
-                password: "password".into(),
-            })
-            .unwrap(),
-        );
-        assert_eq!(created.name, "我的容器");
-        assert!(Path::new(&created.path).join("veil.db").exists());
-        assert_eq!(
-            container(app.execute(ServiceRequest::RefreshContainer).unwrap()).id,
-            created.id
-        );
-        let source = root.path().join("example.txt");
-        std::fs::write(&source, b"example").unwrap();
-        VeilManager::new(PathBuf::from(&created.path))
-            .add_file(&source, "password")
-            .unwrap();
-        let refreshed = container(app.execute(ServiceRequest::RefreshContainer).unwrap());
-        assert_eq!(refreshed.files.len(), 1);
-        assert_eq!(refreshed.files[0].name, "example.txt");
-        assert_eq!(refreshed.files[0].version, 1);
-        assert!(matches!(
-            app.execute(ServiceRequest::LockContainer),
-            Ok(ServiceResponse::Locked)
-        ));
-        assert!(matches!(
-            app.execute(ServiceRequest::RefreshContainer),
-            Err(ServiceError::NotOpen)
-        ));
-        assert!(
-            app.execute(ServiceRequest::OpenContainer {
-                path: created.path.clone(),
-                password: "wrong".into()
-            })
-            .is_err()
-        );
-        let opened = container(
-            app.execute(ServiceRequest::OpenContainer {
-                path: created.path,
-                password: "password".into(),
-            })
-            .unwrap(),
-        );
-        assert_eq!(opened.id, created.id);
-    }
-}
+#[path = "../tests/container/create/session_tests.rs"]
+mod session_tests;

@@ -1,37 +1,37 @@
-//! `veil shell` 子命令：提供针对单个 Veil 的交互式命令循环。
-//! 所属模块：CLI命令适配。核心run为命令循环，print_help/list_files/show_info为展示辅助；依赖CLI适配器、密码输入和stdin，目标是交互操作便利。
-//!
-//! 会话内支持 `ls`/`list`、`info`、`add`、`rm`/`delete`、`ex`/`extract`、`help`
-//! 和 `exit`/`quit`/`q`。本层持续持有密码SecretString，业务操作仍委托服务读取最新数据；
-//! 底层可缓存连接或受保护密码副本，本层不保证所有密钥仅存在于一次命令调用内。
+//! 交互命令在同一个服务实例中使用会话令牌。输入等待期间由服务端独立处理到期。
 
-use super::CliContainer;
-use crate::error::Result;
+use super::{Client, add::ConflictPolicy};
+use crate::error::{ErrorCode, Result};
 use colored::Colorize;
+use serde::{Deserialize, de::IgnoredAny};
 use std::io::{self, Write};
+use veil_protocol::{Direction, params::*};
 
-/// 验证一次密码后进入终端命令循环，复用已取得密码进行文件操作。
-/// 入参：veil_name为容器选择器；password为可选显式密码，None回退环境/TTY。
-/// 返回值：输入EOF或exit/quit/q后Ok(())。
-/// 异常：初次定位/密码验证、stdin/stdout I/O及ls子操作失败返回CommandError；其他子命令多只显示错误并继续。
-/// 注意事项：密码SecretString在整个循环存活；CliContainer复用最初句柄，但add/ex转调子命令会重新解析原selector。只split_whitespace，不支持引号转义或空格路径，不能视为系统shell。
+#[derive(Deserialize)]
+struct View {
+    name: String,
+    files: Vec<File>,
+}
+
+#[derive(Deserialize)]
+struct File {
+    name: String,
+    size: u64,
+}
+
+/// 密码只用于建立会话，进入命令循环前释放。失效时退出，禁止重放上一条命令。
 pub fn run(veil_name: &str, password: Option<String>) -> Result<()> {
-    // shell 生命周期内复用同一 VeilManager，避免每次命令重新解析链接。
-    let resolved = super::resolve_veil(veil_name)?;
+    let resolved: super::CliContainer = super::resolve_veil(veil_name)?;
     let display_name = resolved.name().to_owned();
-    let manager = &resolved;
-
     crate::outln!(
         "{}",
         crate::i18n::t1("shell.opening_named", "name", veil_name).cyan()
     );
-    let password_str = super::prompt_password(crate::i18n::t("prompt.veil_password"), password)?;
-
-    use secrecy::ExposeSecret;
-    let pwd = password_str.expose_secret();
-
-    // 入口处先验证密码；失败时直接退出，不进入交互循环。
-    manager.read_meta(pwd)?;
+    let client = {
+        use secrecy::ExposeSecret;
+        let password = super::prompt_password(crate::i18n::t("prompt.veil_password"), password)?;
+        resolved.open_session(password.expose_secret())?
+    };
 
     // 会话建立成功：输出欢迎标题与命令速览。
     crate::outln!("{}", crate::i18n::t("shell.opened_named").green());
@@ -65,117 +65,119 @@ pub fn run(veil_name: &str, password: Option<String>) -> Result<()> {
         let parts: Vec<&str> = input.split_whitespace().collect();
         let cmd = parts[0];
 
-        // 命令分发保持轻量，具体文件操作仍委托给 VeilManager。
-        match cmd {
+        let result = match cmd {
             "exit" | "quit" | "q" => {
-                // 三种退出写法等价：打印告别语后结束循环。
                 crate::outln!("{}", crate::i18n::t("shell.goodbye").bright_black());
                 break;
             }
             "help" | "h" | "?" => {
-                // 打印会话支持的命令清单。
                 print_help();
+                continue;
             }
             "ls" | "list" => {
-                // 复用会话内的管理器列出文件；失败向上返回并结束会话。
-                list_files(manager, pwd)?;
+                let view: View = client.command(CONTAINER_REFRESH, Empty {})?;
+                list_files(&view.files);
+                continue;
             }
-            "info" => match manager.read_meta(pwd) {
-                // 读取成功则用最新元数据展示身份与统计。
-                Ok(current_metadata) => {
-                    if let Err(e) = show_info(&display_name, &current_metadata) {
-                        // info 失败不影响会话，只显示错误继续循环。
-                        crate::outln!(
-                            "{}",
-                            crate::i18n::t1("shell.info_failed", "error", &e.report()).red()
-                        );
-                    }
-                }
-                Err(e) => {
-                    // 元数据读取失败（如锁冲突）同样只提示，不退出会话。
-                    let error = crate::error::CommandError::from(e);
-                    crate::outln!(
-                        "{}",
-                        crate::i18n::t1("shell.metadata_failed", "error", &error.report()).red()
-                    );
-                }
-            },
+            "info" => client
+                .command::<View>(CONTAINER_REFRESH, Empty {})
+                .map(|view| show_info(&view))
+                .map_err(|error| ("shell.metadata_failed", error)),
             "add" => {
-                // 参数不足只提示用法，不退出会话。
-                if parts.len() < 2 {
+                let Some(source) = parts.get(1) else {
                     crate::outln!("{}", crate::i18n::t("shell.usage_add").yellow());
                     continue;
-                }
-                let file_path = parts[1];
-                // 复用 add 子命令；密码直接用已验证的会话密码，冲突策略固定为逐个询问。
-                if let Err(error) = super::add::run(
-                    veil_name,
-                    file_path,
-                    None,
-                    Some(pwd.to_owned()),
-                    super::add::ConflictPolicy::Ask,
-                ) {
-                    crate::outln!(
-                        "{}",
-                        crate::i18n::t1("shell.add_failed", "error", &error.report()).red()
-                    );
-                }
+                };
+                transfer(&client, Direction::Import, source, "")
+                    .map_err(|error| ("shell.add_failed", error))
             }
             "rm" | "delete" => {
-                if parts.len() < 2 {
+                let Some(&name) = parts.get(1) else {
                     crate::outln!("{}", crate::i18n::t("shell.usage_rm").yellow());
                     continue;
-                }
-                let file_name = parts[1];
-                // 直接调用会话管理器的删除；失败只提示，会话继续。
-                match manager.remove_path(file_name, pwd) {
-                    Ok(_) => {
-                        crate::outln!(
-                            "{}",
-                            crate::i18n::t1("shell.deleted", "path", file_name).green()
-                        );
-                    }
-                    Err(e) => {
-                        let error = crate::error::CommandError::from(e);
-                        crate::outln!(
-                            "{}",
-                            crate::i18n::t1("shell.delete_failed", "error", &error.report()).red()
-                        );
-                    }
-                }
+                };
+                client
+                    .command::<IgnoredAny>(FILE_DELETE, Delete::Session { name: name.into() })
+                    .map(|_| {
+                        crate::outln!("{}", crate::i18n::t1("shell.deleted", "path", name).green());
+                    })
+                    .map_err(|error| ("shell.delete_failed", error))
             }
             "ex" | "extract" => {
-                // 导出需要容器内路径与本地输出路径两个参数。
                 if parts.len() < 3 {
                     crate::outln!("{}", crate::i18n::t("shell.usage_ex").yellow());
                     continue;
                 }
-                let file_name = parts[1];
-                let output_path = parts[2];
-                // 复用 ex 子命令，密码与冲突策略与 add 相同。
-                match super::ex::run(
-                    veil_name,
-                    Some(file_name),
-                    output_path,
-                    Some(pwd.to_owned()),
-                    super::add::ConflictPolicy::Ask,
-                ) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        crate::outln!(
-                            "{}",
-                            crate::i18n::t1("shell.export_failed", "error", &e.report()).red()
-                        );
-                    }
-                }
+                transfer(&client, Direction::Export, parts[1], parts[2])
+                    .map_err(|error| ("shell.export_failed", error))
             }
             _ => {
-                // 未知命令黄色提示，不终止会话。
                 crate::outln!("{}", crate::i18n::t1("shell.unknown", "cmd", cmd).yellow());
+                continue;
             }
+        };
+        if let Err((label, error)) = result {
+            if error.code() == ErrorCode::InvalidSession {
+                return Err(error);
+            }
+            crate::outln!("{}", crate::i18n::t1(label, "error", &error.report()).red());
         }
     }
 
+    Ok(())
+}
+
+fn transfer(client: &Client, direction: Direction, source: &str, destination: &str) -> Result<()> {
+    let mut policy = ConflictPolicy::Ask;
+    let (_, progress) = match direction {
+        Direction::Import => client.transfer::<IgnoredAny>(
+            FILE_IMPORT_STREAM,
+            ImportFiles {
+                sources: vec![source.into()],
+                directory: String::new(),
+            },
+            direction,
+            &mut policy,
+        )?,
+        Direction::Export => client.transfer::<IgnoredAny>(
+            FILE_EXPORT_STREAM,
+            ExportFiles {
+                names: vec![source.into()],
+                destination: destination.into(),
+            },
+            direction,
+            &mut policy,
+        )?,
+    };
+    if let Some(snapshot) = progress {
+        if snapshot.skipped_files > 0 {
+            crate::outln!("已跳过 {} 个文件", snapshot.skipped_files);
+        }
+        if snapshot.completed_files == snapshot.skipped_files && snapshot.total_files > 0 {
+            return Ok(());
+        }
+        if matches!(direction, Direction::Import) && std::path::Path::new(source).is_dir() {
+            let count = snapshot
+                .completed_files
+                .saturating_sub(snapshot.skipped_files);
+            crate::outln!(
+                "{}",
+                crate::i18n::t1("add.files_added", "count", &count.to_string()).green()
+            );
+            return Ok(());
+        }
+    }
+    let message = match direction {
+        Direction::Import => {
+            let target = std::path::Path::new(source)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(source);
+            crate::i18n::t1("add.file_added", "path", target)
+        }
+        Direction::Export => crate::i18n::t1("ex.file_exported", "path", destination),
+    };
+    crate::outln!("{}", message.green());
     Ok(())
 }
 
@@ -224,18 +226,11 @@ fn print_help() {
     );
 }
 
-/// 为交互循环读取并打印当前文件条目。
-/// 入参：manager（&CliContainer）为已定位适配器；password（&str）为本轮借用的会话密码。
-/// 返回值：读取显示完成后Ok(())，无文件打印空状态。
-/// 异常：密码/元数据读取错误传播，run的ls分支会因此退出循环。
-/// 注意事项：按底层返回顺序遍历，不在此排序；每项显示序号、内部路径和明文大小。
-fn list_files(manager: &CliContainer, password: &str) -> Result<()> {
-    let files = manager.list_files(password)?;
-
+fn list_files(files: &[File]) {
     // 空容器只显示空状态，不打印表头。
     if files.is_empty() {
         crate::outln!("{}", crate::i18n::t("common.empty").bright_black());
-        return Ok(());
+        return;
     }
 
     // 标题复用文件数量消息，再逐项输出原始名称和明文大小。
@@ -256,27 +251,19 @@ fn list_files(manager: &CliContainer, password: &str) -> Result<()> {
                 "index",
                 &(i + 1).to_string(),
                 "name",
-                &file.original_name,
+                &file.name,
                 "bytes",
                 &file.size.to_string()
             )
         );
     }
-
-    Ok(())
 }
 
-/// 用已解密元数据打印容器名、文件数和明文总量。
-/// 入参：_veil_name（&str）为未使用兼容参数；metadata（&MetadataView）为外层取得的展示摘要。
-/// 返回值：固定返回Ok(())，不再开库。
-/// 异常：无显式业务错误分支；u64总大小溢出受构建规则影响。
-/// 注意事项：名称取metadata，不取定位缓存；不计算磁盘分配量，也不认证密文正文。
-fn show_info(_veil_name: &str, metadata: &veil_protocol::command::MetadataView) -> Result<()> {
-    // info 子命令直接复用已解密元数据，不进行第二次读取。
+fn show_info(metadata: &View) {
     crate::outln!("{}", crate::i18n::t("info.title").bright_cyan());
     crate::outln!(
         "{}",
-        crate::i18n::t1("info.veil_name", "name", &metadata.veil_name)
+        crate::i18n::t1("info.veil_name", "name", &metadata.name)
     );
     crate::outln!(
         "{}",
@@ -299,6 +286,4 @@ fn show_info(_veil_name: &str, metadata: &veil_protocol::command::MetadataView) 
             &format!("{:.2}", total_size as f64 / 1_048_576.0)
         )
     );
-
-    Ok(())
 }

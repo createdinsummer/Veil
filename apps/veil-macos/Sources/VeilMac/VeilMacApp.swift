@@ -38,11 +38,11 @@ struct VeilMacApp: App {
                     NSApp.setActivationPolicy(.regular)
                     await store.load()
                 }
-                // 系统即将休眠时提交异步锁定；通知回调不等待完成，默认锁定也不会主动清除免密缓存。
+                // 系统即将休眠时提交异步锁定；通知回调不等待完成，自动锁定保留有效的会话令牌。
                 .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)) { _ in
                     Task { await store.lock() }
                 }
-                // 用户会话失活时提交异步锁定，关闭当前浏览状态；不等同于所有密码副本已从内存清零。
+                // 用户会话失活时提交异步锁定，关闭当前浏览状态。
                 .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.sessionDidResignActiveNotification)) { _ in
                     Task { await store.lock() }
                 }
@@ -84,8 +84,8 @@ struct VeilMacApp: App {
                     .keyboardShortcut("e", modifiers: [.command, .shift]).disabled(store.isBusy || store.container == nil)
                 Button("刷新") { Task { await store.refresh() } }
                     .keyboardShortcut("r").disabled(store.isBusy)
-                Button("锁定容器") { Task { await store.lock(forgetPassword: true) } }
-                    .keyboardShortcut("l", modifiers: [.command, .shift]).disabled(store.container == nil && !store.isBusy)
+                Button("锁定所有容器") { Task { await store.lock(forgetSessions: true) } }
+                    .keyboardShortcut("l", modifiers: [.command, .shift])
             }
         }
         // 独立设置窗口（⌘,）：调整提示级别、布局、浏览方式、免密时长等。
@@ -117,12 +117,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// - Parameters: sender: NSApplication 发起退出请求的应用实例，用于稍后回复系统。
     /// - Returns: NSApplication.TerminateReply；没有 Store 时刷新日志后返回 .terminateNow，否则返回 .terminateLater，并在任务结束后回复允许退出。
     /// - Throws: 不向系统抛出异常；Store 自行处理锁定错误，日志刷新接口不返回失败状态。
-    /// - 注意事项: 主 Actor 调用；等待流程结束不保证资源清理全部成功，默认 lock 不主动忘记免密缓存。
+    /// - 注意事项: 主 Actor 调用；等待流程结束不保证资源清理全部成功，退出时撤销所有会话。
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // 状态中枢尚未就绪时仅请求刷新日志并立即允许退出。
         guard let store else { AppLog.flush(); return .terminateNow }
         Task {
-            await store.lock()
+            await store.lock(forgetSessions: true)
             AppLog.flush()
             sender.reply(toApplicationShouldTerminate: true)
         }

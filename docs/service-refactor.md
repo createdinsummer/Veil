@@ -6,9 +6,11 @@
 
 ## 当前实现
 
-[实施附录](service-refactor-appendix.md)按 8 类列出 50 个功能文件，包括仅供内部调用的能力。三个客户端使用[独立 HTTP 路由](local-protocol.md)，旧客户端仍可通过 `/v1/call` 调用同一实现。
+[实施附录](service-refactor-appendix.md)按 8 类列出 50 个功能文件，包括仅供内部调用的能力。三个客户端使用[独立 HTTP 路由](local-protocol.md)。客户端与内嵌服务同步更新，磁盘数据结构保持不变。
 
 [VeilService](../crates/veil-service/src/session/mod.rs) 管理共享资源和请求分发。[会话池](../crates/veil-service/src/session/pool.rs) 按令牌保存已解锁的会话、任务状态和传输层上下文。各令牌独立记录进度、冲突和命令计划，整个服务共用一组物理删除和垃圾回收线程。
+
+同一容器可以同时拥有多个令牌。每个 `Session` 保存容器信息、密钥和生命周期锁句柄。打开、创建和从备份还原都通过会话池登记，池内只保存令牌摘要。未绑定令牌的服务句柄可处理空间、设置和 CLI 计划，不指向任何容器。
 
 功能入口负责选择会话和登记任务。业务函数按需接收 `&Session`、进度、冲突队列或回收队列。分发入口在调用业务函数前释放会话池锁。普通操作借用会话内的容器管理器，流式传输为了绑定任务取消信号单独配置管理器。
 
@@ -28,7 +30,7 @@
 
 ### 2. 找到处理函数后，还得跨文件拼出完整流程
 
-三个客户端已经共用本机协议，进入 Service 后，流式导入仍有两条主要路径。下图只列出维护者判断影响范围时需要关注的节点。
+重构前，三个客户端已经共用本机协议，进入 Service 后，流式导入仍有两条主要路径。下图只列出维护者判断影响范围时需要关注的节点。
 
 ```text
 macOS / iOS 选定目标目录
@@ -212,4 +214,4 @@ cargo test --locked -p veil-service --lib cancelling_import_preserves_committed_
 cargo test --locked -p veil-service --lib partial_import_is_committed_and_retry_skips_only_matching_files
 ```
 
-完整功能清单、旧代码定位、路由、兼容要求和回归命令见[重构实施附录](service-refactor-appendix.md)。
+完整功能清单、旧代码定位、路由、会话约定和回归命令见[重构实施附录](service-refactor-appendix.md)。

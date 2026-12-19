@@ -1,19 +1,17 @@
 //! 文件作用：定义 Veil 本机协议第一版的请求、响应与进度通知格式。
 //! 所属模块：跨客户端公共数据模型。不依赖服务端、套接字或 C ABI，可独立用于 Rust 客户端。
-//! 版本约定：路径选择协议版本；独立路由只含参数，兼容请求保留 operation 标签，响应载荷保留业务字段。
+//! 版本约定：路径选择协议版本；路由确定操作，正文只含参数，响应载荷保留业务字段。
 //! 业务边界：只传递命令、路径与元数据。文件的读取、写入及临时目录生命周期由本机处理。
 
 pub mod command;
 pub mod params;
 mod request;
 
-pub use request::{Request, SessionImportAction, SessionImportResolution};
+pub use request::{SessionImportAction, SessionImportResolution};
 use serde::{Deserialize, Serialize};
 
-/// 单条 JSON 请求的字节上限，原生入口和 HTTP 共用，不限制路径所指文件的大小。
+/// 单条 JSON 请求的字节上限，不限制路径所指文件的大小。
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
-/// 业务调用入口，POST 一条 Request，最终返回一条 Response。
-pub const CALL_PATH: &str = "/v1/call";
 /// WebSocket 订阅入口，连接建立后先发当前进度，再发有变化的快照。
 pub const EVENTS_PATH: &str = "/v1/events";
 

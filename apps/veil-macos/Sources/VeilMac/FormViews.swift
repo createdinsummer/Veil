@@ -85,7 +85,7 @@ struct ContainerFormView: View {
                         .font(.system(size: 10)).foregroundStyle(VeilTheme.muted).frame(maxWidth: .infinity)
                     if !form.isCreate {
                         Label(store.unlockCacheSeconds > 0
-                              ? "解锁成功后，密码只在本机内存中保留 \(store.unlockCacheDescription)，期间重新打开此容器无需再次输入。"
+                              ? "连续空闲 \(store.unlockCacheDescription) 后自动锁定，期间可免密重开。"
                               : "免密重开已关闭，每次打开都需要输入密码。",
                               systemImage: "clock")
                             .font(.system(size: 10)).foregroundStyle(VeilTheme.muted)
@@ -97,7 +97,7 @@ struct ContainerFormView: View {
             }.frame(maxWidth: 520).padding(.horizontal, VeilDesign.layout("content-padding-x"))
                 .padding(.top, 27).padding(.bottom, 45).frame(maxWidth: .infinity)
         }.onAppear { focused = form.isCreate ? .name : .password }
-            // 离开时移除表单持有的输入值，不代表异步任务或缓存中的密码副本也被清除。
+            // 离开时清空表单输入，已提交的解锁请求可能尚未结束。
             .onDisappear { password = ""; confirmation = "" }
     }
 

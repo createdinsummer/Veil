@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use veil_core::{progress, queue::BoundedQueue};
 // 待确认＋展示中＋已解决的总上限：超过则拒绝继续接收新任务。
 const WAIT_LIMIT: usize = 128;
-pub use veil_protocol::command::{ConflictBatch, ConflictView};
+pub use veil_protocol::command::ConflictView;
 
 /// 一个等待用户决策的传输任务：工作负载＋展示视图＋用户已做的选择。
 pub(crate) struct Waiting<W> {

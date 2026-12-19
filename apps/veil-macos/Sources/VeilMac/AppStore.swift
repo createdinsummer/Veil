@@ -2,21 +2,17 @@
 /// Veil macOS 客户端 · 全局状态中枢（AppStore）
 ///
 /// 文件作用：集中保存并编排客户端全部界面状态——空间/容器目录、浏览参数
-///   （分类、搜索、布局）、导入导出任务、冲突裁决、预览与外开、设置项与免密
-///   缓存，同时承担「锁定/解锁、清理临时明文、错误日志导出」等安全生命周期。
+///   （分类、搜索、布局）、导入导出任务、冲突裁决、预览与外开、设置项与容器会话。
 /// 所属模块：客户端状态层（SwiftUI @MainActor ObservableObject，状态管理=集中
 ///   保存界面数据的机制；@MainActor=保证所有改动都在 UI 主线程执行）。
 /// 文件内核心类型清单：
 ///   - DecryptStatus   解密浮层状态
 ///   - AppStore        全局状态中枢（主类型）
-///   - UnlockedPassword 免密密码的内存缓存条目（私有）
 ///   - PreviewAsset    一次预览会话的资产（临时文件与清理责任）
 /// 依赖能力：SwiftUI/AppKit（面板、文件对话框）、ServiceClient（Rust 服务调用）、
 ///   TemporaryFiles / ExternalOpenTracker（临时明文与外部应用登记）、
 ///   TransferDiagnostics（失败诊断）、OpenWithRules（默认应用登记）。
-/// 整体业务目标：编排服务与界面，免密密码仅存内存但过期为按需检查，不保证定时擦除。
-///   锁定清主会话并尽力清临时文件，自动锁定默认保留免密缓存，不能承诺销毁全部副本；
-///   传输通过冲突裁决、进度订阅和协作取消提供反馈。
+/// 会话由服务端管理，客户端只在内存中保存令牌。会话结束时清理浏览状态和临时文件。
 /// ============================================================================
 import AppKit
 import Foundation
@@ -90,7 +86,7 @@ final class AppStore: ObservableObject {
     @Published var notice: String?
     /// 已生成的缩略图缓存：文件 id → 缩略图 PNG 字节（仅在进程内存中）。
     @Published private(set) var thumbnails: [String: Data] = [:]
-    /// 解锁成功后密码在本机内存中的保留时长，来自 app.db。
+    /// 用户设置的会话空闲时长，0 表示关闭免密重开。
     @Published private(set) var unlockCacheSeconds = 3600
     /// 导入提交间隔：批量导入时合并写入加密库的等待秒数，来自 app.db。
     @Published private(set) var importCommitIntervalSeconds = 1
@@ -117,17 +113,8 @@ final class AppStore: ObservableObject {
     private var thumbnailBatch = UUID()
     /// 文件 id → 已生成缩略图时的文件版本号（版本变了才重新生成）。
     private var thumbnailVersions: [String: Int] = [:]
-    /// 只存在进程内存中，随退出消失；不写入 app.db 或磁盘。
-    /// 键为容器 id，值为密码明文与过期时间（免密重开的依据）。
-    private var unlockedPasswords: [String: UnlockedPassword] = [:]
-
-    /// 免密缓存条目：密码明文 + 过期时间，全部只在内存中。
-    private struct UnlockedPassword {
-        /// 本机内存密码文本，移除映射不保证底层所有String副本零化。
-        let secret: String
-        /// 按Date计算的免密重开截止时刻，仅查询时检查，不是定时删除任务。
-        let expiresAt: Date
-    }
+    /// 关闭免密时打开的容器，即使后来启用免密也不能留作重开。
+    private var canResumeSession = false
 
     /// 免密时长的展示文案（如「1 小时」「30 分钟」「关闭」）。
     var unlockCacheDescription: String { Self.durationLabel(unlockCacheSeconds) }
@@ -143,44 +130,6 @@ final class AppStore: ObservableObject {
         case ..<3600: "\(max(1, seconds / 60)) 分钟"
         default: "\(seconds / 3600) 小时"
         }
-    }
-
-    /// 为容器缓存成功解锁时的密码和未来免密截止时间。
-    /// 入参：password（String）为密码明文；id（String）为稳定容器ID。
-    /// 返回值：Void，时长>0保存/覆盖，关闭则移除该ID。
-    /// 异常：不抛错。
-    /// 注意事项：Swift String不受零化包装；删除映射不保证擦除底层全部副本。过期不是定时移除，取用时才校验。
-    private func rememberUnlock(_ password: String, id: String) {
-        guard unlockCacheSeconds > 0 else { unlockedPasswords.removeValue(forKey: id); return }
-        unlockedPasswords[id] = UnlockedPassword(
-            secret: password,
-            expiresAt: Date().addingTimeInterval(TimeInterval(unlockCacheSeconds))
-        )
-    }
-
-    /// 取一个容器尚未过期的内存密码，供免密重开。
-    /// 入参：id（String）为容器ID。
-    /// 返回值：String?，无条目/已过期nil，过期顺便删除；未过期返回secret。
-    /// 异常：不抛错。
-    /// 注意事项：使用Date墙上时钟，时间跳变影响期限；不验证密码仍可打开容器，也不延长有效期。
-    private func cachedUnlock(for id: String) -> String? {
-        guard let entry = unlockedPasswords[id] else { return nil }
-        guard entry.expiresAt > Date() else { unlockedPasswords.removeValue(forKey: id); return nil }
-        return entry.secret
-    }
-
-    /// 观察传输活跃时顺延当前容器已有的免密缓存。
-    /// 入参：无，使用当前container、时长和对应缓存。
-    /// 返回值：Void，无容器/缓存或关闭则跳过，否则将截止设为现在加时长。
-    /// 异常：不抛错。
-    /// 注意事项：不是按Rust续租成功回执顺延，而由本机进度通知触发；不会自动创建缺失条目，也不触发密码验证。
-    private func extendUnlockCacheForActiveTransfer() {
-        guard unlockCacheSeconds > 0, let id = container?.id,
-            let entry = unlockedPasswords[id]
-        else { return }
-        unlockedPasswords[id] = UnlockedPassword(
-            secret: entry.secret,
-            expiresAt: Date().addingTimeInterval(TimeInterval(unlockCacheSeconds)))
     }
 
     /// 是否有操作正在进行。
@@ -312,8 +261,6 @@ final class AppStore: ObservableObject {
                 if progress.operationKind == operation,
                    progress.phaseKind?.isActive == true {
                     transferProgress = progress
-                    // 任务仍在推进：顺延免密缓存，避免长任务结束后密码已过期。
-                    extendUnlockCacheForActiveTransfer()
                     let now = Date()
                     // 刷新节流：至少新增 512 个文件，或距上次刷新超过 10 秒才刷新目录。
                     let enoughProgress = progress.completedFiles > lastRefreshedCompleted
@@ -324,7 +271,7 @@ final class AppStore: ObservableObject {
                        minimumDelayElapsed, (enoughProgress || maximumDelayReached) {
                         lastContainerRefresh = now
                         let ticket = generation
-                        if let view: ContainerSnapshot = try? await client.json(NativeRequest(route: .containerRefresh)), ticket == generation, !Task.isCancelled {
+                        if let view: ContainerSnapshot = try? await client.json(NativeRequest(route: .containerPoll)), ticket == generation, !Task.isCancelled {
                             container = view
                             lastRefreshedCompleted = progress.completedFiles
                         }
@@ -435,7 +382,7 @@ final class AppStore: ObservableObject {
     /// 入参：无。
     /// 返回值：Void，换缩略图批次、清图片/版本映射、目录/分类/搜索/隐藏开关和待删项。
     /// 异常：不抛错，预览文件删除失败经其他清理入口记录。
-    /// 注意事项：不清container、免密缓存、外开登记或全部表单；缩略图Data移除引用非安全擦除。
+    /// 注意事项：不清container、会话令牌、外开登记或全部表单；缩略图Data移除引用非安全擦除。
     private func resetBrowser() {
         thumbnailBatch = UUID()
         thumbnails = [:]
@@ -448,31 +395,51 @@ final class AppStore: ObservableObject {
         pendingDelete = nil
     }
 
-    @discardableResult
-    /// 先隐藏主会话界面并请求取消，再清理临时副本并让Rust锁定。
-    /// 入参：forgetPassword（Bool）默认false保留免密缓存；true移除所有容器免密密码。
-    /// 返回值：Bool，Rust lock请求成功true，失败false但界面仍已清空。
-    /// 异常：错误捕获记录显示，不向外抛；清理失败不保证全部反馈成false。
-    /// 注意事项：不受isBusy阻挡；generation递增只约束主动检查的结果，缓存密码/在途请求/系统外开副本不保证全部销毁。清理临时目录可能影响仍使用明文的外部应用。
-    func lock(forgetPassword: Bool = false) async -> Bool {
-        // 递增代次，只有后续显式比较ticket的旧结果才会停止写回。
+    private func clearSessionView() {
         generation &+= 1
         completeImportReview(nil)
         container = nil
+        canResumeSession = false
+        decryptStatus = nil
         form = nil
         resetBrowser()
         cleanupExternalOpens()
-        // 尽力清理本应用登记的临时副本；删除失败、其他进程副本或未结束任务不能据此保证清除。
         TemporaryFiles.purge(root: TemporaryFiles.directory)
         notice = nil
-        if forgetPassword { unlockedPasswords.removeAll() }
+    }
+
+    private func showSession(_ view: ContainerSnapshot) async {
+        let ticket = generation
+        container = view
+        form = nil
+        canResumeSession = unlockCacheSeconds > 0
+        await client.observeSessionEnd { [weak self, id = view.id] in
+            guard let self, self.generation == ticket, self.container?.id == id else { return }
+            self.clearSessionView()
+            self.notice = "容器会话已失效，请重新解锁"
+        }
+    }
+
+    /// 自动离开时可以保留令牌。手动锁定撤销此客户端持有的全部会话。
+    @discardableResult
+    func lock(forgetSessions: Bool = false) async -> Bool {
+        let resumableID = canResumeSession && !forgetSessions ? container?.id : nil
+        clearSessionView()
         pendingOperations += 1
         defer { pendingOperations -= 1 }
-        _ = await client.cancelTransfer()
+        // 没有传输时，切换容器无需发送取消请求，也不会顺带给旧令牌续期。
+        if transferTitle != nil { _ = await client.cancelTransfer() }
         do {
-            try await client.execute(NativeRequest(route: .containerLock))
+            if forgetSessions {
+                try await client.discardSessions(includeCurrent: true)
+            } else if let resumableID {
+                try await client.suspendSession(for: resumableID)
+            } else {
+                try await client.execute(NativeRequest(route: .containerLock))
+            }
             return true
-        } catch { AppLog.capture(error);
+        } catch {
+            AppLog.capture(error)
             self.error = error.localizedDescription
             return false
         }
@@ -492,46 +459,25 @@ final class AppStore: ObservableObject {
         error = nil
     }
 
-    /// 选择已知容器，优先用未过期密码尝试重开，否则显示密码表单。
-    /// 入参：item（ContainerSummary）为容器ID/缓存名/目录。
-    /// 返回值：Void，忙/已是当前ID则跳过。
-    /// 异常：缓存重开错误记录并移除该ID缓存，回退表单；列表刷新错误只设notice。
-    /// 注意事项：缓存分支await后未统一检查generation，可能迟到写container；任何错误都会移除缓存，不仅密码失效。同ID但换路径也可能因已打开直接忽略。
+    /// 只用已有令牌刷新。服务端找不到会话时，再展示密码表单。
     func chooseContainer(_ item: ContainerSummary) async {
-        guard !isBusy else { return }
-        if container?.id == item.id { return }
+        guard !isBusy, container?.id != item.id else { return }
         if container != nil { guard await lock() else { return } }
-        // 把选中空间切到容器所在空间，让后续新建操作落在正确的位置。
-        if let space = spaces.first(where: { $0.containers.contains(where: { $0.id == item.id }) }) { selectedSpaceID = space.id }
-        error = nil
-        // 同一容器在免密时长内直接用内存中的密码重新打开，不再弹密码框。
-        if let password = cachedUnlock(for: item.id) {
-            pendingOperations += 1
-            defer { pendingOperations -= 1 }
-            do {
-                try await client.execute(NativeRequest(route: .containerLock))
-                resetBrowser()
-                let view: ContainerSnapshot = try await client.json(
-                    NativeRequest(route: .containerOpen, password: password, path: item.path)
-                )
-                container = view
-                form = nil
-                do {
-                    try await reloadCatalog()
-                    if let space = spaces.first(where: { $0.containers.contains(where: { $0.id == view.id }) }) {
-                        selectedSpaceID = space.id
-                    }
-                } catch { AppLog.capture(error);
-                    notice = "容器已打开，空间列表刷新失败：\(error.localizedDescription)"
-                }
-                return
-            } catch { AppLog.capture(error);
-                // 任意重开失败都清缓存并回到表单，不仅密码失效；也可能是路径/服务错误。
-                unlockedPasswords.removeValue(forKey: item.id)
-            }
+        if let space = spaces.first(where: { $0.containers.contains(where: { $0.id == item.id }) }) {
+            selectedSpaceID = space.id
         }
-        // 无免密缓存：展示解锁表单让用户输入密码。
-        form = .open(path: item.path, name: item.name)
+        await perform { ticket in
+            let view = try await self.client.resumeSession(for: item.id, path: item.path)
+            guard ticket == self.generation else { return }
+            guard let view else {
+                self.form = .open(path: item.path, name: item.name)
+                return
+            }
+            self.resetBrowser()
+            await self.showSession(view)
+            do { try await self.reloadCatalog() }
+            catch { AppLog.capture(error); self.notice = "容器已打开，空间列表刷新失败：\(error.localizedDescription)" }
+        }
     }
 
     /// 为可用空间进入创建表单，先锁定当前主会话。
@@ -574,7 +520,9 @@ final class AppStore: ObservableObject {
         panel.canChooseDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
         // 以目录路径当作临时 id，走 chooseContainer 的统一解锁流程。
-        await chooseContainer(ContainerSummary(id: url.path, name: url.lastPathComponent, path: url.path))
+        let known = spaces.flatMap(\.containers).first { $0.path == url.path }
+        let id = known?.id ?? recents.first { $0.path == url.path }?.id ?? url.path
+        await chooseContainer(ContainerSummary(id: id, name: url.lastPathComponent, path: url.path))
     }
 
     /// 为可用当前空间显示导入备份表单。
@@ -588,9 +536,9 @@ final class AppStore: ObservableObject {
         showImportPackage = true
     }
 
-    /// 验证表单后锁旧会话，执行创建/打开/还原并缓存解锁密码。
+    /// 验证表单后创建、打开或还原容器，密码仅用于本次请求。
     /// 入参：form（ContainerForm）为场景；name为创建展示名；password为非空密码；confirmation仅创建校验一致。
-    /// 返回值：Void，成功更新container/form/缓存并尝试刷新目录。
+    /// 返回值：Void，成功更新container/form并尝试刷新目录。
     /// 异常：本地验证设validation错误；请求错误由perform捕获，目录刷新错误单独notice。
     /// 注意事项：创建名先trim；代次过期补发Rust lock，但该请求也可能失败。业务成功后刷新失败仍保持已开容器，创建/还原数据不因此回滚。
     func submit(_ form: ContainerForm, name: String, password: String, confirmation: String) async {
@@ -611,11 +559,9 @@ final class AppStore: ObservableObject {
         if form.isCreate && password != confirmation { error = AppLog.validation("两次输入的密码不一致"); return }
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if form.isCreate && name.isEmpty { error = AppLog.validation("请输入容器名称"); return }
+        guard !isBusy else { return }
+        if container != nil { guard await lock() else { return } }
         await perform { ticket in
-            // Rust 的会话仍负责真实的锁定与密码校验。
-            try await self.client.execute(NativeRequest(route: .containerLock))
-            guard ticket == self.generation else { return }
-            self.container = nil
             self.resetBrowser()
             let request: NativeRequest
             switch form {
@@ -637,10 +583,7 @@ final class AppStore: ObservableObject {
                 try await self.client.execute(NativeRequest(route: .containerLock))
                 return
             }
-            self.container = view
-            self.form = nil
-            // 解锁成功后记住密码，免密时长内重开无需再输入。
-            self.rememberUnlock(password, id: view.id)
+            await self.showSession(view)
             do {
                 try await self.reloadCatalog()
                 if let space = self.spaces.first(where: { $0.containers.contains(where: { $0.id == view.id }) }) { self.selectedSpaceID = space.id }
@@ -688,11 +631,12 @@ final class AppStore: ObservableObject {
                 try await self.client.execute(NativeRequest(route: .containerLock))
                 guard ticket == self.generation else { return }
             }
+            try await self.client.discardSessions(for: [item.id])
+            guard ticket == self.generation else { return }
             let spaces: [Space] = try await self.client.json(
                 NativeRequest(route: .containerDelete, id: item.id)
             )
             guard ticket == self.generation else { return }
-            self.unlockedPasswords.removeValue(forKey: item.id)
             self.spaces = spaces
             self.recents.removeAll { $0.id == item.id }
             self.recents = try await self.client.json(NativeRequest(route: .containerRecent))
@@ -709,7 +653,7 @@ final class AppStore: ObservableObject {
     /// 入参：space（Space）为目标快照。
     /// 返回值：Void，票据有效才更新空间/最近列表和提示。
     /// 异常：请求/解码/最近读取失败由perform处理。
-    /// 注意事项：先按归属清界面，Rust分支负责实际锁会话；免密仅移除快照space.containers列出的ID，离线或嵌套空间未列项不能据此保证全清。
+    /// 注意事项：先按归属清界面，撤销当前和已暂存的相关会话。
     func deleteSpace(_ space: Space) async {
         await perform { ticket in
             let openContainer = self.container
@@ -720,14 +664,16 @@ final class AppStore: ObservableObject {
                 self.container = nil
                 self.form = nil
                 self.resetBrowser()
+                try await self.client.execute(NativeRequest(route: .containerLock))
+                guard ticket == self.generation else { return }
             }
             // 空间目录不可访问（磁盘拔出）时只能删除登记记录，磁盘文件保留。
+            try await self.client.discardSessions(for: space.containers.map(\.id))
+            guard ticket == self.generation else { return }
             let spaces: [Space] = try await self.client.json(
                 NativeRequest(route: space.isAvailable ? .spaceDelete : .spaceDeleteRecord, id: space.id)
             )
             guard ticket == self.generation else { return }
-            // 仅清此展示快照列出的容器密码；离线摘要为空或嵌套空间未列项时不代表全范围缓存已删。
-            for item in space.containers { self.unlockedPasswords.removeValue(forKey: item.id) }
             self.spaces = spaces
             let deletedContainerIDs = Set(space.containers.map(\.id))
             self.recents.removeAll { deletedContainerIDs.contains($0.id) }
@@ -772,21 +718,17 @@ final class AppStore: ObservableObject {
         } catch { AppLog.capture(error); self.error = error.localizedDescription }
     }
 
-    /// 保存免密重开时长。
-    /// 入参：seconds（Int）为秒数，0关闭，服务验证允许范围。
-    /// 返回值：Void，先改unlockCacheSeconds，成功设反馈，失败恢复本次捕获旧值。
-    /// 异常：捕获服务/编码/校验错误并记录显示。
-    /// 注意事项：绕过busy，不保证保存成功；await期间多次保存可交错，失败回退可能覆盖更新的UI选择。成功且为0时移除缓存映射；缩短非零时长不会立即重算已有条目的expiresAt。
+    /// 新会话在签发时读取空闲时长。关闭免密还会立即撤销所有暂存的令牌。
     func setUnlockCache(seconds: Int) async {
-        let previous = unlockCacheSeconds
-        unlockCacheSeconds = seconds
         do {
             try await client.execute(NativeRequest(route: .settingsSet, key: "unlock_cache_seconds", value: .integer(seconds)))
-            // 移除免密缓存映射，不保证Swift String的其他副本安全擦除。
-            if seconds == 0 { unlockedPasswords.removeAll() }
-            settingsFeedback = seconds == 0 ? "已关闭免密重开" : "免密时长已设为 \(unlockCacheDescription)"
+            unlockCacheSeconds = seconds
+            if seconds == 0 {
+                canResumeSession = false
+                try await client.discardSessions()
+            }
+            settingsFeedback = seconds == 0 ? "已关闭免密重开" : "新会话空闲锁定时间已设为 \(unlockCacheDescription)"
         } catch {
-            unlockCacheSeconds = previous
             AppLog.capture(error)
             self.error = error.localizedDescription
         }
@@ -1008,7 +950,7 @@ final class AppStore: ObservableObject {
                     let progress = await self.client.transferProgress()
                     // 失败后尽力刷新一次目录，展示已入库的部分文件。
                     if ticket == self.generation,
-                       let refreshed: ContainerSnapshot = try? await self.client.json(NativeRequest(route: .containerRefresh)), ticket == self.generation { self.container = refreshed }
+                       let refreshed: ContainerSnapshot = try? await self.client.json(NativeRequest(route: .containerPoll)), ticket == self.generation { self.container = refreshed }
                     // 用户主动中止：给出温和提示，不算错误。
                     if ticket == self.generation, let progress, progress.phaseKind == .cancelled {
                         self.notice = "导入已中止，已完成 \(progress.completedFiles) 个文件（其中跳过 \(progress.skippedFiles) 个）"

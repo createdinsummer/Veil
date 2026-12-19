@@ -13,7 +13,7 @@ use veil_http::Server;
 /// 入参：无；iOS 必须先调用 veil_configure_app_data_dir 配置沙盒目录。
 /// 返回值：成功为不透明的服务指针；启动失败或可展开 panic 返回 null。
 /// 异常：操作系统拒绝监听、缺少随机源或线程创建失败时不对外泄露系统详情。
-/// 注意事项：每次调用创建独立会话，与 veil_client_new 的解锁状态互不共享；须配对停止。
+/// 注意事项：每次调用创建独立端点和会话池；须配对停止。
 #[unsafe(no_mangle)]
 pub extern "C" fn veil_http_start() -> *mut Server {
     catch_unwind(|| {

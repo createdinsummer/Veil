@@ -11,7 +11,7 @@
 /* 端点缓冲：data 为字节地址，length 为字节数，kind 为结果类型。 */
 typedef struct { uint8_t *data; size_t length; uint32_t kind; } VeilBuffer;
 
-/* 本机 HTTP 服务。每个句柄独占一份会话和认证凭证。 */
+/* 本机 HTTP 服务。每个句柄独占一个会话池和端点凭证。 */
 typedef struct VeilHttpServer VeilHttpServer;
 /* 启动仅监听回环地址的独立实例，失败返回 NULL；移动端先配置应用数据目录。 */
 VeilHttpServer *veil_http_start(void);

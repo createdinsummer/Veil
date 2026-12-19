@@ -1,10 +1,10 @@
 //! 空间、容器、文件夹和文件删除的服务入口集成测试。
-//! 所属模块：veil-service 删除工作流；通过 ServiceRequest 验证业务对象删除后的可见状态。
+//! 所属模块：veil-service 删除工作流；通过令牌会话验证业务对象删除后的可见状态。
 //! 核心函数：deletion_flow_in_isolated_home 创建隔离子进程；deletion_flow_worker 执行完整删除链路及断言。
 //! 依赖能力：VeilService 请求/响应、临时 HOME、子进程和文件系统。
 //! 业务目标：确认不同层级删除作用于正确对象，环境隔离由父子进程配置完成。
 use std::path::Path;
-use veil_service::{ServiceRequest, ServiceResponse, VeilService};
+use veil_service::SessionPool;
 
 #[test]
 /// 验证容器和空间删除流程仅影响隔离 HOME 中登记的数据。
@@ -44,140 +44,74 @@ fn deletion_flow_worker() {
     let parent_path = root.join("parent-space");
     let child_path = parent_path.join("child-space");
     std::fs::create_dir_all(&child_path).unwrap();
-    let service = VeilService::default();
+    let pool = SessionPool::default();
+    let service = pool.client();
 
-    let spaces = match service
-        .execute(ServiceRequest::CreateSpace {
-            name: "父空间".into(),
-            path: Some(parent_path.clone()),
-        })
-        .unwrap()
-    {
-        ServiceResponse::Spaces(spaces) => spaces,
-        _ => panic!("预期返回空间列表"),
-    };
+    let spaces =
+        veil_service::space::create::execute(&service, "父空间", Some(&parent_path)).unwrap();
     let parent = spaces.iter().find(|space| space.name == "父空间").unwrap();
     let parent_id = parent.id.clone();
-    let spaces = match service
-        .execute(ServiceRequest::CreateSpace {
-            name: "子空间".into(),
-            path: Some(child_path.clone()),
-        })
-        .unwrap()
-    {
-        ServiceResponse::Spaces(spaces) => spaces,
-        _ => panic!("预期返回空间列表"),
-    };
+    let spaces =
+        veil_service::space::create::execute(&service, "子空间", Some(&child_path)).unwrap();
     let child = spaces.iter().find(|space| space.name == "子空间").unwrap();
     let child_id = child.id.clone();
 
-    let removable = match service
-        .execute(ServiceRequest::CreateInSpace {
-            space: "父空间".into(),
-            name: "待删除容器".into(),
-            password: "password".into(),
-        })
-        .unwrap()
-    {
-        ServiceResponse::Container(container) => container,
-        _ => panic!("预期返回容器"),
-    };
+    let (token, removable) = pool
+        .create("父空间".into(), "待删除容器".into(), "password".into())
+        .unwrap();
+    let service = pool.get(&token).unwrap();
     let removable_path = Path::new(&removable.path).to_path_buf();
-    let reader = VeilService::default();
-    reader
-        .execute(ServiceRequest::OpenContainer {
-            path: removable.path.clone(),
-            password: "password".into(),
-        })
+    let (reader_token, _) = pool
+        .open(removable.path.clone(), "password".into())
         .unwrap();
-    assert!(
-        service
-            .execute(ServiceRequest::DeleteContainer {
-                id: removable.id.clone()
-            })
-            .is_err()
-    );
+    let reader = pool.get(&reader_token).unwrap();
+    assert!(veil_service::container::delete::execute(&service, &removable.id).is_err());
     assert!(removable_path.is_dir());
-    assert!(matches!(
-        reader.execute(ServiceRequest::RefreshContainer).unwrap(),
-        ServiceResponse::Container(_)
-    ));
-    reader.execute(ServiceRequest::LockContainer).unwrap();
-    service
-        .execute(ServiceRequest::DeleteContainer { id: removable.id })
-        .unwrap();
+    assert_eq!(
+        veil_service::container::refresh::execute(&reader)
+            .unwrap()
+            .id,
+        removable.id
+    );
+    veil_service::container::lock::execute(&reader).unwrap();
+    veil_service::container::delete::execute(&service, &removable.id).unwrap();
     assert!(!removable_path.exists());
 
-    let active = match service
-        .execute(ServiceRequest::CreateInSpace {
-            space: "子空间".into(),
-            name: "保留到空间删除".into(),
-            password: "password".into(),
-        })
-        .unwrap()
-    {
-        ServiceResponse::Container(container) => container,
-        _ => panic!("预期返回容器"),
-    };
+    let (token, active) = pool
+        .create("子空间".into(), "保留到空间删除".into(), "password".into())
+        .unwrap();
+    let service = pool.get(&token).unwrap();
     let single = root.join("single.txt");
     let tree = root.join("tree");
     std::fs::create_dir(&tree).unwrap();
     std::fs::write(&single, b"single").unwrap();
     std::fs::write(tree.join("leaf.txt"), b"leaf").unwrap();
-    service
-        .execute(ServiceRequest::ImportSessionFiles {
-            sources: vec![single.display().to_string(), tree.display().to_string()],
-            directory: String::new(),
-        })
-        .unwrap();
-    let view = match service
-        .execute(ServiceRequest::RemoveSessionPath {
-            name: "single.txt".into(),
-        })
-        .unwrap()
-    {
-        ServiceResponse::Container(view) => view,
-        _ => panic!("预期返回容器"),
-    };
+    veil_service::file::import::execute(
+        &service,
+        vec![single.display().to_string(), tree.display().to_string()],
+        String::new(),
+    )
+    .unwrap();
+    let view = veil_service::file::delete::execute(&service, "single.txt").unwrap();
     assert_eq!(view.files.len(), 1);
-    let view = match service
-        .execute(ServiceRequest::RemoveSessionPath {
-            name: "tree".into(),
-        })
-        .unwrap()
-    {
-        ServiceResponse::Container(view) => view,
-        _ => panic!("预期返回容器"),
-    };
+    let view = veil_service::file::delete::execute(&service, "tree").unwrap();
     assert!(view.files.is_empty());
 
     // 同空间另一个容器仍打开时，也能删除未使用的容器。
-    let disposable = match reader
-        .execute(ServiceRequest::CreateInSpace {
-            space: "子空间".into(),
-            name: "可独立删除".into(),
-            password: "password".into(),
-        })
-        .unwrap()
-    {
-        ServiceResponse::Container(view) => view,
-        _ => panic!("预期容器"),
-    };
-    reader
-        .execute(ServiceRequest::DeleteContainer { id: disposable.id })
+    let (token, disposable) = pool
+        .create("子空间".into(), "可独立删除".into(), "password".into())
         .unwrap();
-    assert!(
-        matches!(service.execute(ServiceRequest::RefreshContainer).unwrap(), ServiceResponse::Container(view) if view.path == active.path)
+    let reader = pool.get(&token).unwrap();
+    veil_service::container::delete::execute(&reader, &disposable.id).unwrap();
+    assert_eq!(
+        veil_service::container::refresh::execute(&service)
+            .unwrap()
+            .path,
+        active.path
     );
 
     // 删除父空间时，当前打开的子空间会先释放共享锁；子空间记录也随目录一起清除。
-    let spaces = match service
-        .execute(ServiceRequest::DeleteSpace { id: parent_id })
-        .unwrap()
-    {
-        ServiceResponse::Spaces(spaces) => spaces,
-        _ => panic!("预期返回空间列表"),
-    };
+    let spaces = veil_service::space::delete::execute(&service, &parent_id).unwrap();
     assert!(!parent_path.exists());
     assert!(!spaces.iter().any(|space| space.id == child_id));
     assert!(!Path::new(&active.path).exists());
@@ -185,15 +119,7 @@ fn deletion_flow_worker() {
     let default = spaces.iter().find(|space| space.is_default).unwrap();
     let old_default_id = default.id.clone();
     let old_default_path = Path::new(&default.path).to_path_buf();
-    let spaces = match service
-        .execute(ServiceRequest::DeleteSpace {
-            id: old_default_id.clone(),
-        })
-        .unwrap()
-    {
-        ServiceResponse::Spaces(spaces) => spaces,
-        _ => panic!("预期返回空间列表"),
-    };
+    let spaces = veil_service::space::delete::execute(&service, &old_default_id).unwrap();
     let recreated = spaces.iter().find(|space| space.is_default).unwrap();
     assert_ne!(recreated.id, old_default_id);
     assert!(!old_default_path.exists());

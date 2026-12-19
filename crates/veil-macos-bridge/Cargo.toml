@@ -14,19 +14,18 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 [dependencies]
 # veil-core：错误日志系统（client_error/export/flush）与测试期快速 KDF 开关。
 veil-core = { path = "../veil-core" }
-# veil-service：统一请求翻译、设置适配与业务执行；桥接层处理缓冲所有权及错误封装。
+# veil-service：配置本机应用数据目录；桥接层处理缓冲所有权及错误封装。
 veil-service = { path = "../veil-service" }
-# 公共请求类型及本机 HTTP 服务生命周期；旧接口仍直接调用业务分发。
-veil-protocol = { path = "../veil-protocol" }
+# 本机 HTTP 服务生命周期。
 veil-http = { path = "../veil-http" }
 # serde：只序列化借用本机凭证的临时端点视图。
 serde = { version = "1", features = ["derive"] }
-# serde_json：Swift 请求 JSON 的解析与响应 JSON 的编码。
+# serde_json：端点信息编码。
 serde_json = "1"
-# zeroize：请求副本、返回缓冲释放前对敏感字节清零（Zeroizing/zeroize）。
+# zeroize：返回缓冲释放前对敏感字节清零。
 zeroize = "1.9"
-strum = { version = "0.27", default-features = false, features = ["derive"] }
 
 [dev-dependencies]
+veil-protocol = { path = "../veil-protocol" }
 # tempfile：测试中创建隔离的临时目录作为 app 数据目录。
 tempfile = "3.8"

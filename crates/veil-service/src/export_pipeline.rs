@@ -633,7 +633,7 @@ fn publish(
 }
 
 /// 协调容器到外部文件系统的分阶段导出，保留已发布成果并收敛各线程。
-/// 入参：manager/password 为容器；names（`Vec<String>`）非空，每项容器路径，空字符串可代表根；destination（&Path）为非空输出位置；progress（&Progress）提供任务进度；control（&`Arc<ConflictQueue<Work>>`）供外部处理冲突；interactive（bool）决定是否等待审核。
+/// 入参：manager/password 为容器；names（`Vec<String>`）非空，每项容器路径，空字符串可代表根；destination（&Path）为非空输出位置；transfer 提供进度和会话续期检查点；control（&`Arc<ConflictQueue<Work>>`）供外部处理冲突；interactive（bool）决定是否等待审核。
 /// 返回值：所有阶段成功结束返回 Ok(())，不额外返回文件清单。
 /// 异常：输入/源/输出范围无效、读租约、密码/密钥/数据库/认证/I/O/阶段失败返回 VeilError；最终取消优先于保存错误，子线程 panic 可传播。
 /// 注意事项：先去重选择并去除已选祖先下的重复项，申请覆盖全部来源的公共目录读租约。单文件把 destination 当精确文件名，多项拼顶层名称。扫描无界，解密/完成有界；已发布文件和已建目录不整体回滚，未发布临时文件只尽力清理。调用线程须绑定进度上下文。
@@ -642,10 +642,11 @@ pub(crate) fn run(
     password: &str,
     names: Vec<String>,
     destination: &Path,
-    progress: &progress::Progress,
+    transfer: &mut crate::session::FileTransfer<'_>,
     control: &Arc<ConflictQueue<Work>>,
     interactive: bool,
 ) -> Result<()> {
+    let progress = transfer.progress;
     if names.is_empty() || destination.as_os_str().is_empty() {
         return Err(invalid("请选择导出文件和导出位置"));
     }
@@ -856,6 +857,7 @@ pub(crate) fn run(
             policy,
             |_| 1,
             |state| {
+                transfer.checkpoint();
                 if shared.stopped() {
                     return Err(VeilError::Cancelled);
                 }

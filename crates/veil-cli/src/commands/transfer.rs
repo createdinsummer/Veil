@@ -7,11 +7,11 @@ use std::io::{self, IsTerminal, Write};
 use veil_core::progress::Snapshot;
 
 /// 将服务推送的传输快照渲染到交互终端stderr。
-/// 入参：snapshot（Snapshot）按值传入，包含发现/完成/跳过/待选数量及阶段。
+/// 入参：snapshot（&Snapshot）借用，包含发现/完成/跳过/待选数量及阶段。
 /// 返回值：无；非终端不打印，终态阶段打印换行。
 /// 异常：flush错误忽略；eprint/eprintln底层输出失败可能panic，不通过此接口返回。
 /// 注意事项：完成数含跳过；扫描中总数增长，百分比不是固定工作量承诺，不主动限到100。只展示，不推进文件任务或改变冲突策略。
-pub(super) fn progress(snapshot: Snapshot) {
+pub(super) fn progress(snapshot: &Snapshot) {
     // 非终端环境不打印进度，避免污染脚本或管道的输出。
     if !io::stderr().is_terminal() {
         return;

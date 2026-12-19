@@ -1,41 +1,41 @@
 //! 文件作用：锁定原生客户端与 HTTP 共用的 JSON 字段、命名及空载荷含义。
-//! 所属模块：独立协议兼容性测试；不需要监听端口、应用数据库或系统权限。
+//! 所属模块：独立路由的请求与响应测试；不需要监听端口、应用数据库或系统权限。
 
 use serde_json::{Value, json};
-use veil_protocol::{Event, Request, Response};
+use veil_protocol::{Event, Response, params::*};
 
-/// 验证典型操作及整批决议可由 Rust 客户端按约定编码并读回。
-/// 入参：无；返回值：无；异常：值类型或字段名变化导致断言失败。
-/// 注意事项：只比较 JSON 语义，不要求对象字段顺序一致。
-#[test]
-fn commands_round_trip() {
-    for value in [
-        json!({"operation":"list_spaces"}),
-        json!({"operation":"stream_import_files","sources":["/tmp/照片.jpg"],"directory":""}),
-        json!({"operation":"resolve_export_conflicts","id":"batch","resolutions":[{"target":"a","action":"overwrite"}]}),
-        json!({"operation":"set_preference","key":"test","value":false}),
-        json!({"operation":"transfer_progress"}),
-        json!({"operation":"cancel_transfer"}),
-    ] {
-        let request: Request = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(serde_json::to_value(request).unwrap(), value);
-    }
+fn round_trip<T: serde::de::DeserializeOwned + serde::Serialize>(value: Value) {
+    let request: T = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(request).unwrap(), value);
 }
 
-/// 拒绝未知操作、参数缺失、无参操作附加字段、嵌套决议多余字段与重复判别标签。
-/// 入参：无；返回值：无；异常：任意无效请求解码成功即失败。
-/// 注意事项：重复键直接用文本测试，避免中间 JSON 对象消除重复项。
 #[test]
-fn invalid_commands_are_rejected() {
-    for input in [
-        r#"{"operation":"unknown"}"#,
-        r#"{"operation":"export_file","name":"a"}"#,
-        r#"{"operation":"lock","extra":1}"#,
-        r#"{"operation":"resolve_import_conflicts","id":"b","resolutions":[{"target":"a","action":"skip","extra":1}]}"#,
-        r#"{"operation":"lock","operation":"refresh"}"#,
-    ] {
-        assert!(serde_json::from_str::<Request>(input).is_err());
-    }
+fn route_parameters_round_trip() {
+    round_trip::<Empty>(json!({}));
+    round_trip::<OpenContainer>(json!({"path":"/tmp/c","password":"test"}));
+    round_trip::<CreateContainer>(json!({"space":"s","name":"c","password":"test"}));
+    round_trip::<Unpack>(json!({"path":"/tmp/x.veil","space":"s","password":"test"}));
+    round_trip::<ImportFiles>(json!({"sources":["/tmp/照片.jpg"],"directory":""}));
+    round_trip::<ResolveConflicts>(
+        json!({"direction":"export","id":"batch","resolutions":[{"target":"a","action":"overwrite"}]}),
+    );
+    round_trip::<SetPreference>(json!({"key":"test","value":false}));
+}
+
+#[test]
+fn invalid_parameters_are_rejected() {
+    assert!(serde_json::from_str::<Empty>(r#"{"operation":"lock"}"#).is_err());
+    assert!(serde_json::from_str::<Empty>(r#"{"extra":1}"#).is_err());
+    assert!(serde_json::from_str::<ExportFile>(r#"{"name":"a"}"#).is_err());
+    assert!(
+        serde_json::from_str::<OpenContainer>(r#"{"path":"x","password":"a","password":"b"}"#)
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<OpenContainer>(r#"{"path":"x","password":"a","token":"b"}"#)
+            .is_err()
+    );
+    assert!(serde_json::from_str::<ResolveConflicts>(r#"{"direction":"import","id":"b","resolutions":[{"target":"a","action":"skip","extra":1}]}"#).is_err());
 }
 
 /// 验证空成功、错误和进度事件的外层结构可无歧义解码。

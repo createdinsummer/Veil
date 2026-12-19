@@ -1,4 +1,4 @@
-//! 两种协议入口共用的回环客户端。每次请求使用独立连接，始终核对禁止缓存响应头。
+//! 回环客户端。每次请求使用独立连接，始终核对禁止缓存响应头。
 use serde_json::Value;
 use std::{
     io::{Read, Write},
@@ -6,7 +6,28 @@ use std::{
     time::Duration,
 };
 use veil_http::Server;
-use veil_protocol::CALL_PATH;
+use veil_protocol::params::SESSION_HEADER;
+
+pub struct Client {
+    server: Server,
+    pub session: Option<String>,
+}
+
+impl Client {
+    pub fn start() -> Self {
+        Self {
+            server: Server::start().unwrap(),
+            session: None,
+        }
+    }
+}
+
+impl std::ops::Deref for Client {
+    type Target = Server;
+    fn deref(&self) -> &Server {
+        &self.server
+    }
+}
 
 /// 连接测试服务并限制读写等待时间，避免协议退化时测试永久阻塞。
 /// 入参：server 为已启动实例；返回值：阻塞 TCP 连接。
@@ -17,6 +38,22 @@ pub fn connect(server: &Server) -> TcpStream {
     stream.set_read_timeout(timeout).unwrap();
     stream.set_write_timeout(timeout).unwrap();
     stream
+}
+
+/// 用指定令牌建立真实事件订阅，复用普通回环请求的超时设置。
+pub fn subscribe(server: &Server, token: &str) -> tungstenite::WebSocket<TcpStream> {
+    use tungstenite::client::IntoClientRequest;
+    let mut request = format!("ws://{}{}", server.address(), veil_protocol::EVENTS_PATH)
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", server.token()).parse().unwrap(),
+    );
+    request
+        .headers_mut()
+        .insert(SESSION_HEADER, token.parse().unwrap());
+    tungstenite::client(request, connect(server)).unwrap().0
 }
 
 /// 只写出请求，保留连接供普通读回或模拟停服时仍未结束的调用。
@@ -33,36 +70,41 @@ pub fn submit(server: &Server, route: &str, headers: &str, body: &str) -> TcpStr
 /// 返回值：状态码与 JSON 响应；异常：读写或解析失败使测试失败。
 /// 注意事项：每条报文使用新连接，响应头必须禁止缓存；不在断言中输出请求凭证。
 pub fn send(server: &Server, route: &str, headers: &str, body: &str) -> (u16, Value) {
-    let mut stream = submit(server, route, headers, body);
+    receive(submit(server, route, headers, body), route)
+}
+
+pub fn receive(mut stream: TcpStream, route: &str) -> (u16, Value) {
     let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
+    stream
+        .read_to_string(&mut response)
+        .unwrap_or_else(|e| panic!("{route} {e}"));
     let (head, data) = response.split_once("\r\n\r\n").unwrap();
     assert!(head.to_lowercase().contains("cache-control: no-store"));
     let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
     (status, serde_json::from_str(data).unwrap())
 }
 
-/// 在真实回环连接上投递带凭证的 JSON 请求。
-/// 入参：server 为本客户端服务；request 为测试请求对象；返回值：状态与完整响应。
-/// 异常：请求失败由 send 中的断言定位；注意事项：保留失败载荷供调用方核对错误码。
-pub fn call(server: &Server, request: Value) -> (u16, Value) {
+pub fn headers(server: &Client) -> String {
+    let mut headers = format!(
+        "Authorization: Bearer {}\r\nContent-Type: application/json\r\n",
+        server.token()
+    );
+    if let Some(token) = &server.session {
+        headers.push_str(&format!("{SESSION_HEADER}: {token}\r\n"));
+    }
+    headers
+}
+pub fn post(server: &Client, path: &str, body: Value) -> (u16, Value) {
     send(
         server,
-        &format!("POST {CALL_PATH}"),
-        &format!(
-            "Authorization: Bearer {}\r\nContent-Type: application/json; charset=utf-8\r\n",
-            server.token()
-        ),
-        &request.to_string(),
+        &format!("POST {path}"),
+        &headers(server),
+        &body.to_string(),
     )
 }
-
-/// 断言一次普通业务请求成功并提取数据字段。
-/// 入参：server 与 request 同 call；返回值：响应 data，允许为 null。
-/// 异常：状态码或结构不符即失败；注意事项：先检查字段存在，避免将缺失误判为空。
-pub fn ok(server: &Server, request: Value) -> Value {
-    let (status, response) = call(server, request);
-    assert_eq!(status, 200, "{response}");
+pub fn data(server: &Client, path: &str, body: Value) -> Value {
+    let (status, response) = post(server, path, body);
+    assert_eq!(status, 200, "{path} {response}");
     assert_eq!(response["status"], "ok");
     assert!(response["unstable"].is_boolean());
     response.get("data").unwrap().clone()

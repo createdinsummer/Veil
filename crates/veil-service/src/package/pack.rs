@@ -16,20 +16,21 @@ use veil_core::{database::CONTAINER_DB, veil_package::VeilPackageWriter};
 
 /// 按指定文件名导出当前会话，不覆盖已有文件。失败时不自动重试。
 pub fn execute(service: &VeilService, destination: String) -> Result<(), ServiceError> {
-    service.trace("ExportSessionPackage", true, || {
-        service.transfer(Operation::ExportPackage, || {
-            service.with_session(|session| pack_session(session, destination))
-        })
+    service.session_transfer("ExportSessionPackage", Operation::ExportPackage, || {
+        service.with_file_session(|session, transfer| pack_session(session, transfer, destination))
     })
 }
 
 fn pack_session(
     session: &crate::session::Session,
+    transfer: &mut crate::session::FileTransfer<'_>,
     destination: String,
 ) -> Result<(), ServiceError> {
     crate::package::VeilPacker::new(destination)
         .without_overwrite()
-        .pack_container(session.manager(), &session.keys.database)?;
+        .pack_with_checkpoints(session.manager(), &session.keys.database, || {
+            transfer.checkpoint()
+        })?;
     Ok(())
 }
 
@@ -64,7 +65,7 @@ pub fn commit(
     commit_plan(service, plan, password)
 }
 
-/// 执行已取出的计划，提交前重新检查目标状态。兼容入口复用相同的写入边界。
+/// 执行已取出的计划，提交前重新检查目标状态。
 pub(crate) fn commit_plan(
     service: &VeilService,
     plan: PackPlan,
@@ -77,7 +78,7 @@ pub(crate) fn commit_plan(
     })
 }
 
-/// 兼容准备入口，默认使用容器展示名。此处只检查占用，不预留输出路径。
+/// 准备备份路径，默认使用容器展示名。此处只检查占用，不预留输出路径。
 pub(crate) fn output_path(name: &str, output: Option<&str>) -> Result<PathBuf, ServiceError> {
     let path = output
         .map(PathBuf::from)
@@ -86,18 +87,6 @@ pub(crate) fn output_path(name: &str, output: Option<&str>) -> Result<PathBuf, S
         return Err(WorkflowError::PackOutputExists(path).into());
     }
     Ok(path)
-}
-
-/// 在容器读租约下打包，返回已发布的文件数和包大小。统计失败时包可能已存在。
-pub(crate) fn pack(
-    manager: &VeilManager,
-    output: &Path,
-    password: &str,
-) -> Result<(usize, u64), VeilError> {
-    let count = VeilPacker::new(output)
-        .without_overwrite()
-        .pack_container(manager, password)?;
-    Ok((count, std::fs::metadata(output)?.len()))
 }
 
 /// 服务层准备的打包计划：目标容器与输出 .veil 包路径（准备阶段产物）。
@@ -234,6 +223,16 @@ impl VeilPacker {
         manager: &VeilManager,
         password: &str,
     ) -> crate::error::Result<usize> {
+        self.pack_with_checkpoints(manager, password, || {})
+    }
+
+    // 只有会话导出传入续期检查点。命令行和直接调用打包器无需会话。
+    fn pack_with_checkpoints(
+        &self,
+        manager: &VeilManager,
+        password: &str,
+        mut checkpoint: impl FnMut(),
+    ) -> crate::error::Result<usize> {
         let manager =
             VeilManager::new(manager.veil_dir.clone()).with_lock_options(self.options.clone());
         // 容器级读租约固定数据库与密文文件的同一版本；密文直接流式写入包，
@@ -241,6 +240,7 @@ impl VeilPacker {
         let guard = manager
             .lock_manager(password)
             .acquire_container(LockMode::Read)?;
+        checkpoint();
         let db = manager.open_db(password)?;
         // 打包开始前校验一次凭证，确保拿到的是真实有效的读租约。
         let credentials = guard.credentials()?;
@@ -257,6 +257,7 @@ impl VeilPacker {
         let metadata = db.metadata()?;
         // 估算总字节数用于进度条：所有密文文件长度之和。
         let total = metadata.files.iter().try_fold(0u64, |total, file| {
+            checkpoint();
             total.checked_add(
                 std::fs::metadata(manager.veil_dir.join(&file.encrypted_name))
                     .ok()?
@@ -267,8 +268,10 @@ impl VeilPacker {
         // 先写数据库快照段，再逐个流式追加密文段。
         let mut writer = VeilPackageWriter::new(&self.output_path, &database)?;
         for f in &metadata.files {
+            checkpoint();
             writer.add_file(&f.encrypted_name, &manager.veil_dir.join(&f.encrypted_name))?;
         }
+        checkpoint();
         // 结束前再次校验凭证：期间租约若失效（如被回收），不能产出不一致的包。
         let credentials = guard.credentials()?;
         locks::validate_many(

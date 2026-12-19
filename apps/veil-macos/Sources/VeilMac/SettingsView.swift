@@ -148,9 +148,9 @@ struct SettingsView: View {
         }
     }
 
-    /// 设置解锁密码在本机内存中复用的时长；0 表示每次都要求输入。
+    /// 设置新会话的空闲时长，0 表示离开后需要重新解锁。
     private var unlockCacheRow: some View {
-        SettingsRow("免密时长", detail: "解锁后重新打开同一容器免输密码的时长；导入/导出等长任务进行中会自动顺延。") {
+        SettingsRow("免密时长", detail: "连续空闲达到设定时长后自动锁定。导入导出期间不计时。关闭后，离开容器即锁定。") {
             Picker("免密时长", selection: Binding(
                 get: { store.unlockCacheSeconds },
                 set: { seconds in Task { await store.setUnlockCache(seconds: seconds) } }

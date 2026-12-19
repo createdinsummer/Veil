@@ -1,104 +1,10 @@
 //! 文件作用：为带容器选择器和准备/提交阶段的命令提供公共 JSON 模型。
-//! 所属模块：本机协议 v1。命令请求使用 operation=command，具体动作由 action 标识。
+//! 所属模块：本机协议 v1。命令使用独立路由。
 //! 业务边界：准备阶段只交回实例内有效的令牌和展示字段。数据库对象、密钥和计划留在服务内部。
-//! 依赖能力：Serde 负责编解码；进度、取消和冲突决议沿用顶层公共请求。
+//! 依赖能力：Serde 负责编解码；进度、取消和冲突决议使用传输路由。
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-
-/// 命令入口支持的动作。密码只用于当前请求，禁止派生 Debug 或把正文交给日志系统。
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Command {
-    /// 按名称、标识、容器目录或 .veil-link 解析一次，返回稳定定位令牌。
-    PrepareContainer { selector: String },
-    /// 在已定位容器上操作；id 来自本实例最近一次 prepare_container。
-    Operate {
-        id: String,
-        password: String,
-        task: ContainerTask,
-    },
-    /// 准备创建，保留指定工作区、独立目录、便携模式和自定义链接的原有语义。
-    PrepareCreate {
-        target: String,
-        link_output: Option<String>,
-        work_name: Option<String>,
-        work_root: Option<PathBuf>,
-        dedicated: bool,
-        portable: bool,
-    },
-    /// 准备打包，output 为空时由服务层生成默认名称。
-    PreparePack {
-        selector: String,
-        output: Option<String>,
-    },
-    /// 准备还原包并生成新链接。
-    PrepareUnpack {
-        package_path: String,
-        name: Option<String>,
-        work_name: Option<String>,
-        link_output: Option<String>,
-    },
-    /// 准备写出一个指向已登记容器的链接。
-    PrepareLink {
-        target: String,
-        output: Option<PathBuf>,
-    },
-    /// 消费一次准备令牌，只有写出链接不需要提供口令。
-    Commit {
-        id: String,
-        password: Option<String>,
-    },
-    /// 检查是否已有定位信息，不导出本地缓存正文。
-    ResolveContainer { selector: String },
-    /// 用指定口令验证容器并重新登记。
-    RegisterContainer {
-        directory: PathBuf,
-        password: String,
-    },
-    /// 校验新口令，交互式二次输入的一致性仍由客户端负责。
-    ValidatePassword { password: String },
-    /// 返回可展示的本机配置摘要。
-    ConfigSummary {},
-    /// 返回本机应用数据库路径。
-    ConfigPath {},
-    /// 计算当前终端提示级别，环境变量由客户端显式传递。
-    EffectiveHintLevel { override_value: Option<String> },
-    /// 在服务端查询并登记一次性提示的展示状态。
-    ShouldShowHint {
-        kind: HintKind,
-        override_value: Option<String>,
-    },
-    /// 保存提示级别；取值由服务层校验。
-    SetHintLevel { level: String },
-}
-
-/// 使用已定位的容器。导入允许重命名，导出支持目标冲突处理。
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ContainerTask {
-    /// 读取展示摘要和 MIME 分布。
-    Info {},
-    /// 读取目录树与 shell 所需的文件摘要。
-    Metadata {},
-    /// 按文件列出名称、版本数、大小和加密时间。
-    List {},
-    /// 查询逻辑路径的类型。
-    PathKind { path: String },
-    /// 删除一个文件或整棵子树。
-    Remove { path: String },
-    /// 移动文件或目录，返回最后采用的目标路径。
-    Move { from: String, to: String },
-    /// 修改口令，full 为 true 时同时重新加密文件。
-    ChangePassword { new: String, full: bool },
-    /// 将本机来源导入容器内指定目标，空值表示使用原名。
-    Import {
-        source: PathBuf,
-        destination: Option<String>,
-    },
-    /// 向本机指定位置导出容器内路径。
-    Export { name: String, destination: PathBuf },
-}
 
 /// 只暴露终端展示需要的文件信息，不序列化容器密钥、随机数、内容哈希或版本链。
 #[derive(Serialize, Deserialize, Clone)]

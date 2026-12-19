@@ -280,12 +280,11 @@ pub const CONTAINER_RECENT: &str = "/v1/container/recent";
 pub const CONTAINER_RESOLVE: &str = "/v1/container/resolve";
 pub const CONTAINER_RESOLVE_PREPARE: &str = "/v1/container/resolve/prepare";
 pub const CONTAINER_REGISTER: &str = "/v1/container/register";
-pub const CONTAINER_CREATE: &str = "/v1/container/create";
 pub const CONTAINER_CREATE_PREPARE: &str = "/v1/container/create/prepare";
 pub const CONTAINER_CREATE_COMMIT: &str = "/v1/container/create/commit";
-pub const CONTAINER_OPEN: &str = "/v1/container/open";
 pub const CONTAINER_LOCK: &str = "/v1/container/lock";
 pub const CONTAINER_REFRESH: &str = "/v1/container/refresh";
+pub const CONTAINER_POLL: &str = "/v1/container/poll";
 pub const CONTAINER_INFO: &str = "/v1/container/info";
 pub const CONTAINER_METADATA: &str = "/v1/container/metadata";
 pub const CONTAINER_VALIDATE_PASSWORD: &str = "/v1/container/validate_password";
@@ -314,7 +313,6 @@ pub const TRANSFER_RESOLVE_CONFLICTS: &str = "/v1/transfer/resolve_conflicts";
 pub const PACKAGE_PACK: &str = "/v1/package/pack";
 pub const PACKAGE_PACK_PREPARE: &str = "/v1/package/pack/prepare";
 pub const PACKAGE_PACK_COMMIT: &str = "/v1/package/pack/commit";
-pub const PACKAGE_UNPACK: &str = "/v1/package/unpack";
 pub const PACKAGE_UNPACK_PREPARE: &str = "/v1/package/unpack/prepare";
 pub const PACKAGE_UNPACK_COMMIT: &str = "/v1/package/unpack/commit";
 
@@ -335,4 +333,5 @@ pub const DIAGNOSTICS_EXPORT_LOGS: &str = "/v1/diagnostics/export_logs";
 /// 独立容器会话。仍需端点 Bearer，后续请求通过请求头选择会话。
 pub const SESSION_OPEN: &str = "/v1/session/open";
 pub const SESSION_CREATE: &str = "/v1/session/create";
+pub const SESSION_UNPACK: &str = "/v1/session/unpack";
 pub const SESSION_HEADER: &str = "x-veil-session";

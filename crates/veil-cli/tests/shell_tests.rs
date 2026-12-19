@@ -155,3 +155,43 @@ fn shell_exports_a_folder_through_the_shared_pipeline() {
         "two"
     );
 }
+
+#[test]
+fn shell_expired_while_waiting_does_not_reopen_with_the_original_password() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use veil_service::storage::app::{AppStore, UNLOCK_CACHE_SETTING};
+
+    let env = TestEnv::new("shell-expiry-test");
+    let link = env.init("expire");
+    let app = env.home.path().join("app");
+    AppStore::open(&app)
+        .unwrap()
+        .set_user_setting(UNLOCK_CACHE_SETTING, &1.into())
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_veil"))
+        .current_dir(env.work.path())
+        .env("HOME", env.home.path())
+        .env("VEIL_APP_DATA_DIR", &app)
+        .env("VEIL_TEST_KDF", "fast")
+        .env("VEIL_HINTS", "off")
+        .env("VEIL_PASSWORD", &env.password)
+        .arg("shell")
+        .arg(link)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut prompt = Vec::new();
+    stdout.read_until(b'>', &mut prompt).unwrap();
+    assert!(prompt.ends_with(b"veil>"));
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    writeln!(child.stdin.take().unwrap(), "info").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("2003"), "{error}");
+    assert!(!error.contains(&env.password));
+}

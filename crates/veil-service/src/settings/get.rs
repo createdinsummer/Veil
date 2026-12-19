@@ -50,11 +50,11 @@ impl AppStore {
         validate_setting(key, &value)?;
         Ok(value)
     }
-    /// 功能：为解锁会话确定内存中免密凭据的保留秒数。
+    /// 功能：读取会话池签发新令牌时使用的空闲时长。
     /// 入参：self: &AppStore，读取 unlock_cache_seconds 用户设置。
     /// 返回值：Ok(u64)，范围 0～86400，默认 3600，0 表示关闭免密保留。
     /// 异常：数据库、JSON 或值类型/范围校验失败传播 VeilError。
-    /// 注意事项：只提供策略数值，不保存密码、不设置实际定时器，也不证明其他会话已应用该值。
+    /// 注意事项：签发时读取一次空闲时长，后续业务请求按该时长推迟到期时间。
     pub fn unlock_cache_seconds(&self) -> Result<u64> {
         let value = self.user_setting(UNLOCK_CACHE_SETTING)?;
         value.as_u64().ok_or_else(|| invalid("免密时长无效"))

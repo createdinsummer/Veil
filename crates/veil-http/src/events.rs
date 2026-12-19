@@ -2,7 +2,7 @@
 //! 所属模块：本机协议的只读通知通道。业务指令、冲突决议和取消仍通过 HTTP 提交。
 //! 依赖能力：Axum 协议升级、Tokio 定时采样及 VeilService 共享快照。
 
-use crate::{Session, api::error};
+use crate::{RequestContext, api::error};
 use axum::{
     extract::{
         Extension,
@@ -20,7 +20,7 @@ use veil_protocol::Event;
 /// 异常：升级后断连只回收该订阅，不影响原业务请求。
 /// 注意事项：通知连接不接收业务正文，对入站帧和整条消息都设置小上限。
 pub(super) async fn subscribe(
-    Extension(session): Extension<Arc<Session>>,
+    Extension(session): Extension<Arc<RequestContext>>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let Ok(upgrade) = upgrade else {
@@ -50,7 +50,7 @@ pub(super) async fn subscribe(
 /// 入参：socket 为单个订阅；session 为订阅所属的客户端实例。
 /// 返回值：断开后返回 ()；异常：编码、读写或写入超时只结束本订阅。
 /// 注意事项：不缓存历史；短任务可能跳过中间状态，最终结果以 HTTP 响应为准。
-async fn publish(mut socket: WebSocket, session: Arc<Session>) {
+async fn publish(mut socket: WebSocket, session: Arc<RequestContext>) {
     let mut ticks = tokio::time::interval(Duration::from_millis(150));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last = String::new();
@@ -61,6 +61,10 @@ async fn publish(mut socket: WebSocket, session: Arc<Session>) {
                 _ => break,
             },
             _ = ticks.tick() => {
+                if session.service.session_ended() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
                 let event = Event::Progress(session.service.transfer_progress());
                 let Ok(text) = serde_json::to_string(&event) else { break };
                 if text == last { continue; }

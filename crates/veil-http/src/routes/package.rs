@@ -9,7 +9,6 @@ pub(super) fn routes() -> Routes {
         .route(PACKAGE_PACK, endpoint(Mode::Regular, pack))
         .route(PACKAGE_PACK_PREPARE, endpoint(Mode::Command, pack_prepare))
         .route(PACKAGE_PACK_COMMIT, endpoint(Mode::Command, pack_commit))
-        .route(PACKAGE_UNPACK, endpoint(Mode::Regular, unpack))
         .route(
             PACKAGE_UNPACK_PREPARE,
             endpoint(Mode::Command, unpack_prepare),
@@ -37,15 +36,6 @@ fn pack_commit(service: &VeilService, input: Credentials) -> Outcome {
         service,
         &input.id,
         &input.password,
-    )?))
-}
-
-fn unpack(service: &VeilService, input: Unpack) -> Outcome {
-    Ok(success(api::unpack::execute(
-        service,
-        input.path,
-        input.space,
-        input.password.into_string(),
     )?))
 }
 

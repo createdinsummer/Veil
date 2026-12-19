@@ -221,13 +221,13 @@ fn move_worker() {
     let root = Path::new(&root);
     let ids: Vec<String> =
         serde_json::from_slice(&fs::read(root.join("move-ids")).unwrap()).unwrap();
-    veil_service::VeilService::default()
-        .execute(veil_service::ServiceRequest::MoveContainer {
-            id: &ids[0],
-            target_space: &ids[1],
-            password: "pw",
-        })
-        .unwrap();
+    veil_service::container::copy::execute(
+        &veil_service::VeilService::default(),
+        &ids[0],
+        &ids[1],
+        "pw",
+    )
+    .unwrap();
 }
 #[test]
 /// 验证容器复制失败后清理未完成目标，同时源容器保持可用。
@@ -372,26 +372,19 @@ fn link_competition_worker() {
     let name = std::env::var("VEIL_LINK_COMPETITION_NAME").unwrap();
     let output = root.join("shared.veil-link");
     let service = veil_service::VeilService::default();
-    let plan = match service
-        .execute(veil_service::ServiceRequest::PrepareCreate {
-            options: veil_service::workflow::CreateOptions {
-                target: &name,
-                link_output: output.to_str(),
-                work_name: None,
-                work_root: None,
-                dedicated: false,
-                portable: false,
-            },
-        })
-        .unwrap()
-    {
-        veil_service::ServiceResponse::CreatePrepared(p) => p,
-        _ => unreachable!(),
-    };
-    let result = service.execute(veil_service::ServiceRequest::CommitCreate {
-        plan,
-        password: "pw",
-    });
+    let plan = veil_service::container::create::prepare(
+        &service,
+        veil_service::workflow::CreateOptions {
+            target: &name,
+            link_output: output.to_str(),
+            work_name: None,
+            work_root: None,
+            dedicated: false,
+            portable: false,
+        },
+    )
+    .unwrap();
+    let result = veil_service::container::create::commit(&service, &plan.id, "pw");
     if name == "alpha" {
         assert!(result.is_ok());
     } else {

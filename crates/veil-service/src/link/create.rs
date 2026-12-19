@@ -34,7 +34,7 @@ pub fn commit(service: &VeilService, id: &str) -> std::result::Result<PathBuf, S
     commit_plan(service, plan)
 }
 
-/// 执行已取出的计划，提交前重新检查目标状态。兼容入口复用相同的写入边界。
+/// 执行已取出的计划，提交前重新检查目标状态。
 pub(crate) fn commit_plan(
     service: &VeilService,
     plan: LinkPlan,

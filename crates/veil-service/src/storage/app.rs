@@ -20,9 +20,9 @@ use std::{
     sync::OnceLock,
 };
 
-/// 免密时长的设置键：解锁成功后密码在本机内存中保留的秒数。
+/// 会话空闲超时沿用免密时长设置，单位为秒。
 pub const UNLOCK_CACHE_SETTING: &str = "unlock_cache_seconds";
-/// 未单独设置时，解锁成功后密码默认在本机内存中保留 1 小时。
+/// 未单独设置时，新会话连续空闲 1 小时后自动锁定。
 pub const DEFAULT_UNLOCK_CACHE_SECONDS: u64 = 3600;
 /// 免密时长上限：24 小时；0 表示关闭免密。
 pub const MAX_UNLOCK_CACHE_SECONDS: u64 = 86_400;
@@ -87,13 +87,7 @@ pub fn app_data_dir() -> Result<PathBuf> {
     }
     // 测试：每个进程一个临时目录，避免测试互相污染。
     #[cfg(test)]
-    {
-        static TEST_DIRECTORY: OnceLock<tempfile::TempDir> = OnceLock::new();
-        return Ok(TEST_DIRECTORY
-            .get_or_init(|| tempfile::TempDir::new().expect("测试目录"))
-            .path()
-            .into());
-    }
+    return test_support::app_data_dir();
     // 桌面端与 CLI：系统数据目录下的 Veil 子目录（两者必须一致）。
     #[cfg(not(test))]
     dirs::data_local_dir()
@@ -1049,42 +1043,9 @@ fn validate_record<T: Serialize>(kind: &str, key: &str, value: &T) -> Result<()>
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "../tests/storage/app/tests.rs"]
+mod tests;
 
-    /// 功能：验证iOS 空间路径重绑：只接受本应用默认空间形状的迁移。
-    /// 入参：无；测试自行构造空间、设置或路径样本。
-    /// 返回值：无；所有断言通过即场景验证成功。
-    /// 异常：准备数据或调用失败、断言不符时 panic，使测试失败。
-    /// 注意事项：用于验证本场景边界，不代表其他设置或路径形状也被接受。
-    #[test]
-    fn ios_space_relocation_only_accepts_own_default_space() {
-        let id = "aab695cd-3e2c-48d6-9d27-e2ec6770db17";
-        let old = format!(
-            "/private/var/mobile/Containers/Data/Application/62291DE1-522B-499F-A6A5-E8344D5B3A8C/Library/Application Support/Veil/spaces/{id}"
-        );
-        let root = Path::new(
-            "/private/var/mobile/Containers/Data/Application/9DA3F8B1-D6DA-4804-936F-D85706175424/Library/Application Support/Veil",
-        );
-        assert_eq!(
-            ios_relocated_space_path(Path::new(&old), root, id),
-            Some(root.join("spaces").join(id))
-        );
-        assert_eq!(
-            ios_relocated_space_path(Path::new(&old), root, "not-an-id"),
-            None
-        );
-        assert_eq!(
-            ios_relocated_space_path(Path::new(&old.replace("/spaces/", "/other/")), root, id),
-            None
-        );
-        assert_eq!(
-            ios_relocated_space_path(Path::new(&old), Path::new("/tmp/other"), id),
-            None
-        );
-        assert_eq!(
-            ios_relocated_space_path(&root.join("spaces").join(id), root, id),
-            None
-        );
-    }
-}
+#[cfg(test)]
+#[path = "../tests/storage/app/test_support.rs"]
+mod test_support;

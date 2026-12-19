@@ -1,6 +1,6 @@
 //! 文件作用：在应用进程内按需启动 Veil 本机 HTTP 服务，供同一客户端调用。
-//! 所属模块：本机传输层。每次启动独占一份 VeilService、随机端口和访问凭证；
-//! 同一实例的多个连接共享解锁状态、传输进度及冲突队列，不能分给不相干的客户端。
+//! 所属模块：本机传输层。每次启动独占会话池、随机端口和访问凭证。
+//! 同一令牌的连接共享解锁状态、传输进度及冲突队列。
 //! 核心清单：Server 管理监听线程与释放，api 处理鉴权和业务请求，events 推送进度。
 //! 依赖能力：Tokio 驱动套接字，Hyper 解析 HTTP/1，Axum 处理路由和协议升级。
 //! 文件内容留在本机文件系统，传输层只传递命令、路径、元数据与执行结果。
@@ -29,12 +29,12 @@ use tokio::{
 use veil_service::VeilService;
 use zeroize::Zeroizing;
 
-/// 每个实例独立持有的服务状态。克隆 Arc 只延长同一份状态的生命周期。
-struct Session {
-    pool: Arc<veil_service::session::SessionPool<Arc<Semaphore>>>,
+/// 端点及请求共享的 HTTP 上下文。业务会话仅由会话池持有。
+struct RequestContext {
+    pool: Arc<veil_service::SessionPool<Arc<Semaphore>>>,
     /// 仅在本机调用方与服务端之间共享；不派生 Debug，不写入磁盘。
     token: Arc<Zeroizing<String>>,
-    /// 同一客户端共用的容器、进度及冲突队列。
+    /// 认证后按会话令牌选择分发句柄。无令牌时只提供端点资源。
     service: VeilService,
     /// 每次只接受一个普通业务操作，独立保留控制通道，避免两个传输争用一个进度槽。
     operation: Arc<Semaphore>,
@@ -77,14 +77,13 @@ impl Server {
             let _context = runtime.enter();
             TcpListener::from_std(socket)?
         };
-        let pool = Arc::new(veil_service::session::SessionPool::new(|| {
+        let pool = Arc::new(veil_service::SessionPool::new(|| {
             Arc::new(Semaphore::new(1))
         }));
-        let session = Arc::new(Session {
+        let session = Arc::new(RequestContext {
             service: pool.client(),
             pool,
             token: Arc::clone(&token),
-
             operation: Arc::new(Semaphore::new(1)),
             subscribers: Arc::new(Semaphore::new(4)),
         });
@@ -106,8 +105,6 @@ impl Server {
                 }
                 // 销毁运行时会关闭连接并等待仍在执行的阻塞操作，之后再释放会话。
                 drop(runtime);
-                // 主动关闭兼容会话，其他令牌由会话池统一释放。
-                let _ = veil_service::container::lock::execute(&session.service);
             })?;
         Ok(Self {
             address,
@@ -151,7 +148,11 @@ impl Drop for Server {
 /// 返回值：停止后返回 ()，随函数退出释放监听端口。
 /// 异常：接收失败时短暂退避；单个请求头超时、断连或报文错误只结束该连接。
 /// 注意事项：限制并发连接与请求头，业务执行时间不受读取超时限制；不记录含凭证的报文。
-async fn serve(listener: TcpListener, session: Arc<Session>, mut stopped: oneshot::Receiver<()>) {
+async fn serve(
+    listener: TcpListener,
+    session: Arc<RequestContext>,
+    mut stopped: oneshot::Receiver<()>,
+) {
     let router = api::router(session);
     let connections = Arc::new(Semaphore::new(32));
     loop {

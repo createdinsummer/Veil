@@ -11,8 +11,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
+use veil_service::VeilService;
 use veil_service::execution::{ExecutionEndpoint, ExecutionOwner, ExecutionService, Liveness};
-use veil_service::{ServiceRequest, ServiceResponse, VeilService};
 
 /// 子进程向父测试进程公布的执行服务端点和存活对象身份。
 #[derive(Serialize, Deserialize)]
@@ -164,17 +164,14 @@ fn remote_thread_and_task_queries_follow_real_lifecycle() {
         service.check_owner(&advertisement.task, Some(&wrong_key), timeout),
         Liveness::Unknown
     );
-    match VeilService::default()
-        .execute(ServiceRequest::CheckExecution {
-            owner: &advertisement.task,
-            endpoint: Some(endpoint),
-            timeout,
-        })
-        .unwrap()
-    {
-        ServiceResponse::ExecutionStatus(status) => assert_eq!(status, Liveness::Alive),
-        _ => panic!("响应类型错误"),
-    }
+    let status = veil_service::execution::check(
+        &VeilService::default(),
+        &advertisement.task,
+        Some(endpoint),
+        timeout,
+    )
+    .unwrap();
+    assert_eq!(status, Liveness::Alive);
     child
         .0
         .stdin

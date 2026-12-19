@@ -869,4 +869,5 @@ impl<F: Future> Future for TrackedFuture<F> {
 }
 
 #[cfg(test)]
+#[path = "../tests/execution/tests.rs"]
 mod tests;

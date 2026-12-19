@@ -137,11 +137,7 @@ import ImageIO
     /// 注意事项：generation使有票据检查的结果过期，不强制取消所有缩略图/后台任务；Data/UIImage/String移除引用不等于安全零化。清理失败不恢复已删内容。
     func clearLocalData() async {
         guard !busy else { return }
-        // 递增票据，使后续显式比较generation的旧任务不再写回；未检查的轮询/刷新仍需各自处理。
-        generation += 1
-        // 立即清空界面上的一切敏感状态。
-        container = nil; preview = nil; export = nil; exportSelection = nil; directory = ""; search = ""; category = nil
-        thumbnails.removeAll(); textThumbnails.removeAll(); thumbnailTasks.removeAll(); thumbnailFailures.removeAll()
+        clearSessionView()
         busy = true; error = nil
         defer { busy = false }
         do {
@@ -174,17 +170,19 @@ import ImageIO
     func deleteContainer(_ item: ContainerSummary) async -> Bool {
         var deleted = false
         await run { ticket in
-            let items: [Space] = try await self.client.json(
-                NativeRequest(route: .containerDelete, id: item.id)
-            )
-            guard ticket == self.generation else { return }
-            // 删除的正是当前解锁容器：清空浏览、预览、缩略图等一切残留。
+            // 删除当前容器前，先清空浏览状态并关闭令牌。
             if self.container?.id == item.id {
                 self.container = nil; self.preview = nil; self.export = nil; self.exportSelection = nil
                 self.directory = ""; self.search = ""; self.category = nil
                 self.thumbnails.removeAll(); self.textThumbnails.removeAll()
                 self.thumbnailTasks.removeAll(); self.thumbnailFailures.removeAll()
+                try await self.client.execute(NativeRequest(route: .containerLock))
+                guard ticket == self.generation else { return }
             }
+            let items: [Space] = try await self.client.json(
+                NativeRequest(route: .containerDelete, id: item.id)
+            )
+            guard ticket == self.generation else { return }
             self.spaces = items
             // 若当前选中空间被删掉，回退到默认空间或第一个空间。
             if !items.contains(where: { $0.id == self.selectedSpace }) {
@@ -199,7 +197,7 @@ import ImageIO
     /// 入参：space（Space）为已选空间快照，id定位、isAvailable选策略。
     /// 返回值：Void，成功响应且票据有效才更新界面和提示。
     /// 异常：错误由run捕获。
-    /// 注意事项：isAvailable可能已变化，服务重新检查；删除成功前界面旧会话仍保留，若服务锁定后失败，需后续刷新纠正界面。
+    /// 注意事项：isAvailable可能已变化，服务重新检查；删除前先关闭关联的会话，删除失败时保持锁定。
     func deleteSpace(_ space: Space) async {
         await run { ticket in
             let openContainer = self.container
@@ -207,17 +205,19 @@ import ImageIO
             let belongsToSpace = space.containers.contains(where: { $0.id == openContainer?.id })
                 || openContainer.map { URL(fileURLWithPath: $0.path).deletingLastPathComponent().path == space.path } == true
             // 可用空间删磁盘数据；不可用空间只删 app.db 里的登记记录。
-            let items: [Space] = try await self.client.json(
-                NativeRequest(route: space.isAvailable ? .spaceDelete : .spaceDeleteRecord, id: space.id)
-            )
-            guard ticket == self.generation else { return }
-            // 解锁中的容器随空间一起没了：清空全部浏览状态。
+            // 删除当前空间前，先清空浏览状态并关闭令牌。
             if belongsToSpace {
                 self.container = nil; self.preview = nil; self.export = nil; self.exportSelection = nil
                 self.directory = ""; self.search = ""; self.category = nil
                 self.thumbnails.removeAll(); self.textThumbnails.removeAll()
                 self.thumbnailTasks.removeAll(); self.thumbnailFailures.removeAll()
+                try await self.client.execute(NativeRequest(route: .containerLock))
+                guard ticket == self.generation else { return }
             }
+            let items: [Space] = try await self.client.json(
+                NativeRequest(route: space.isAvailable ? .spaceDelete : .spaceDeleteRecord, id: space.id)
+            )
+            guard ticket == self.generation else { return }
             self.spaces = items
             // 当前选中空间被删则回退默认 / 第一个空间。
             if !items.contains(where: { $0.id == self.selectedSpace }) {
@@ -260,19 +260,23 @@ import ImageIO
             // 服务端已解锁容器但界面会话已失效（例如中途锁定）：回锁服务端，不留未锁定会话。
             guard ticket == self.generation else { try await self.client.execute(NativeRequest(route: .containerLock)); return }
             self.container = result; self.directory = ""; success = true
+            await self.client.observeSessionEnd { [weak self, id = result.id] in
+                guard let self, self.generation == ticket, self.container?.id == id else { return }
+                self.clearSessionView()
+                self.notice = "容器会话已失效，请重新解锁"
+            }
             try await self.reload()
         }
         return success
     }
-    /// 立即清界面主会话、取消共享传输并向Rust请求锁定。
-    /// 入参：无。
-    /// 返回值：Void，不受busy入口限制。
-    /// 异常：Rust锁定失败记录并设error，不恢复原界面。
-    /// 注意事项：generation递增仅约束显式检查者，底层取消为协作式；在途密码副本和临时文件可能晚于此方法清理，不能声称全部旧任务强制失效。
-    func lock() async {
-        // 递增代次并清界面，已持旧ticket且主动比较的结果会被忽略，不强制停止所有后台工作。
+    private func clearSessionView() {
         generation += 1; completeImportReview(nil); container = nil; preview = nil; export = nil; exportSelection = nil; directory = ""; search = ""; category = nil
         thumbnails.removeAll(); textThumbnails.removeAll(); thumbnailTasks.removeAll(); thumbnailFailures.removeAll()
+    }
+
+    /// 手动锁定或切入后台时立即清空界面，再撤销服务端会话。
+    func lock() async {
+        clearSessionView()
         _ = await client.cancelTransfer()
         // 等待Rust清主会话；不撤回在途密码副本。失败记录并显示，界面保持清空。
         do { try await client.execute(NativeRequest(route: .containerLock)) } catch { AppLog.capture(error); self.error = error.localizedDescription }
@@ -377,7 +381,7 @@ import ImageIO
         } catch {
             // 失败时先尝试刷新容器快照，保留已导入的文件列表。
             if ticket == generation,
-               let refreshed: ContainerSnapshot = try? await client.json(NativeRequest(route: .containerRefresh)), ticket == generation { container = refreshed }
+               let refreshed: ContainerSnapshot = try? await client.json(NativeRequest(route: .containerPoll)), ticket == generation { container = refreshed }
             // 用户主动取消：给出温和的中止提示而不是错误弹窗。
             if let progress = await client.transferProgress(), ticket == generation, progress.phaseKind == .cancelled {
                 notice = "导入已中止，已完成 \(progress.completed_files) 个文件（其中跳过 \(progress.skipped_files) 个）"

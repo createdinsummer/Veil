@@ -1,27 +1,14 @@
-//! 解锁并登记容器，取得生命周期锁后再次读取，成功后替换原会话。
+//! 解锁并登记容器，取得生命周期锁后再次读取，由会话池签发独立令牌。
 
+use crate::ServiceError;
 use crate::{
     ContainerView,
     session::{Session, container_view},
     veil_ops::VeilManager,
 };
-use crate::{ServiceError, VeilService};
 use std::path::PathBuf;
 use zeroize::Zeroizing;
 
-/// 校验口令与路径，返回新会话视图。会话切换前失败时保持原解锁状态。
-pub fn execute(
-    service: &VeilService,
-    path: String,
-    password: String,
-) -> Result<ContainerView, ServiceError> {
-    service.run("OpenContainer", || {
-        veil_core::logging::remember_sensitive(&password);
-        service.install(|| unlock(path, Zeroizing::new(password)))
-    })
-}
-
-/// 构造完整解锁结果，由分发入口决定注册令牌还是更新兼容会话。
 pub(crate) fn unlock(
     path: String,
     password: Zeroizing<String>,

@@ -26,7 +26,7 @@ use std::time::Duration;
 
 /// 供本机 Rust 调用方查询租约持有者，沿用执行服务的超时与 Unknown 语义。
 /// 查询不改变租约，无法取得本进程执行身份时返回初始化错误。
-pub(crate) fn check(
+pub fn check(
     service: &crate::VeilService,
     owner: &ExecutionOwner,
     endpoint: Option<&ExecutionEndpoint>,

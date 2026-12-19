@@ -213,7 +213,7 @@ final class NativeClientTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: existingFile), Data("已有文件".utf8))
     }
 
-    /// 验证免密缓存窗口内可重开容器，过期后必须重新输入密码。
+    /// 验证会话有效期内可重开容器，过期后必须重新输入密码。
     /// - Parameters: 无；由 XCTest 调用。
     /// - Returns: Void；业务结果通过断言验证，不符合预期会登记测试失败。
     /// - Throws: 环境未设置时抛出 XCTSkip；文件系统、日志导出、本机协议调用或 XCTUnwrap 失败可传播错误。
@@ -234,14 +234,14 @@ final class NativeClientTests: XCTestCase {
         await store.lock()
         XCTAssertNil(store.container)
         XCTAssertNil(store.form)
-        // 自动锁定后，同一容器在 1 小时内直接用内存密码重开，不出现密码表单。
+        // 自动锁定后，同一容器在 1 小时内直接用会话令牌重开，不出现密码表单。
         await store.chooseContainer(ContainerSummary(id: created.id, name: created.name, path: created.path))
         XCTAssertNil(store.error)
         XCTAssertNil(store.form)
         XCTAssertEqual(store.container?.id, created.id)
 
-        // 主动锁定会清除内存密码，必须重新输入。
-        await store.lock(forgetPassword: true)
+        // 主动锁定会撤销会话，必须重新输入。
+        await store.lock(forgetSessions: true)
         await store.chooseContainer(ContainerSummary(id: created.id, name: created.name, path: created.path))
         XCTAssertEqual(store.form?.id, ContainerForm.open(path: created.path, name: created.name).id)
         store.cancelForm()
@@ -251,13 +251,87 @@ final class NativeClientTests: XCTestCase {
         await store.submit(.open(path: created.path, name: created.name), name: "",
                            password: password, confirmation: "")
         XCTAssertNotNil(store.container)
+        // 空闲时切走不发取消请求，截止时间仍从打开时算起。
+        try await Task.sleep(for: .milliseconds(600))
         await store.lock()
-        try await Task.sleep(for: .milliseconds(1200))
+        try await Task.sleep(for: .milliseconds(600))
         await store.chooseContainer(ContainerSummary(id: created.id, name: created.name, path: created.path))
         XCTAssertEqual(store.form?.id, ContainerForm.open(path: created.path, name: created.name).id)
         store.cancelForm()
         await store.setUnlockCache(seconds: 3600)
-        await store.lock(forgetPassword: true)
+        await store.lock(forgetSessions: true)
+    }
+
+    func testActiveSessionExpiresWithoutUiRequestsAndZeroClosesOnLeave() async throws {
+        guard ProcessInfo.processInfo.environment["VEIL_APP_DATA_DIR"] != nil,
+              ProcessInfo.processInfo.environment["VEIL_NATIVE_TESTS"] == "1" else {
+            throw XCTSkip("会话集成测试需要独立的测试目录")
+        }
+        let store = AppStore()
+        await store.load()
+        let space = try XCTUnwrap(store.activeSpace)
+        await store.setUnlockCache(seconds: 1)
+        let password = "session-expiry-test"
+        await store.submit(.create(space: space.id), name: "会话过期 " + UUID().uuidString,
+                           password: password, confirmation: password)
+        let opened = try XCTUnwrap(store.container)
+        let item = ContainerSummary(id: opened.id, name: opened.name, path: opened.path)
+        // 主动刷新续期，跨过首次截止时间仍保持解锁。之后事件订阅不能阻止空闲锁定。
+        try await Task.sleep(for: .milliseconds(550))
+        await store.refresh()
+        XCTAssertNil(store.error)
+        try await Task.sleep(for: .milliseconds(550))
+        XCTAssertEqual(store.container?.id, item.id)
+        store.search = "secret"
+        for _ in 0..<50 {
+            if store.container == nil { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertNil(store.container)
+        XCTAssertEqual(store.search, "")
+        await store.chooseContainer(item)
+        XCTAssertEqual(store.form?.id, ContainerForm.open(path: item.path, name: item.name).id)
+        await store.setUnlockCache(seconds: 0)
+        await store.submit(.open(path: item.path, name: item.name), name: "", password: password, confirmation: "")
+        await store.refresh()
+        XCTAssertNil(store.error)
+        XCTAssertEqual(store.container?.id, item.id)
+        await store.lock()
+        await store.chooseContainer(item)
+        XCTAssertEqual(store.form?.id, ContainerForm.open(path: item.path, name: item.name).id)
+        await store.setUnlockCache(seconds: 3600)
+        await store.lock(forgetSessions: true)
+    }
+
+    func testSwitchPreservesTokensAndDeletionReleasesInactiveSession() async throws {
+        guard ProcessInfo.processInfo.environment["VEIL_APP_DATA_DIR"] != nil,
+              ProcessInfo.processInfo.environment["VEIL_NATIVE_TESTS"] == "1" else {
+            throw XCTSkip("会话集成测试需要独立的测试目录")
+        }
+        let store = AppStore()
+        await store.load()
+        let space = try XCTUnwrap(store.activeSpace)
+        await store.setUnlockCache(seconds: 3600)
+        func create() async throws -> ContainerSummary {
+            await store.submit(.create(space: space.id), name: "会话切换 " + UUID().uuidString,
+                               password: "session-test", confirmation: "session-test")
+            let view = try XCTUnwrap(store.container)
+            return ContainerSummary(id: view.id, name: view.name, path: view.path)
+        }
+        let first = try await create()
+        let second = try await create()
+        await store.chooseContainer(first)
+        XCTAssertEqual(store.container?.id, first.id)
+        let deleted = await store.deleteContainer(second)
+        XCTAssertTrue(deleted, store.error ?? "")
+        XCTAssertEqual(store.container?.id, first.id)
+        let third = try await create()
+        await store.lock(forgetSessions: true)
+        for item in [first, third] {
+            await store.chooseContainer(item)
+            XCTAssertEqual(store.form?.id, ContainerForm.open(path: item.path, name: item.name).id)
+            store.cancelForm()
+        }
     }
 
     /// 验证进入新容器表单会锁定先前容器，取消后清除 Store.form 和错误；不验证视图密码文本或内存擦除。
@@ -593,6 +667,17 @@ final class NativeClientTests: XCTestCase {
         catch { XCTAssertTrue(error.localizedDescription.contains("打开容器")) }
         let reopened: ContainerSnapshot = try await client.json(NativeRequest(route: .containerOpen, password: "native-test-password", path: container.path))
         XCTAssertEqual(reopened.id, container.id)
+        let archive = root.appendingPathComponent("备份.veil")
+        try await client.execute(NativeRequest(route: .packagePack, destination: archive.path))
+        try await client.execute(NativeRequest(route: .containerLock))
+        try await client.execute(NativeRequest(route: .containerLock))
+        let _: [Space] = try await client.json(NativeRequest(route: .containerDelete, id: container.id))
+        let restored: ContainerSnapshot = try await client.json(
+            NativeRequest(route: .packageUnpack, space: space.id, password: "native-test-password", path: archive.path)
+        )
+        XCTAssertEqual(restored.id, container.id)
+        let restoredBytes = try await client.preview(name: "说明.txt")
+        XCTAssertEqual(restoredBytes, content)
         try await client.execute(NativeRequest(route: .containerLock))
     }
 }

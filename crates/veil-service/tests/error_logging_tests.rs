@@ -52,16 +52,8 @@ fn error_logging_worker() {
     veil.init_veil("private-container", "sensitive-password")
         .unwrap();
     let service = veil_service::VeilService::default();
-    assert!(
-        service
-            .execute(veil_service::ServiceRequest::RefreshContainer)
-            .is_err()
-    );
-    assert!(
-        service
-            .execute(veil_service::ServiceRequest::ValidateNewPassword { password: "" })
-            .is_err()
-    );
+    assert!(veil_service::container::refresh::execute(&service).is_err());
+    assert!(veil_service::container::validate_password::execute(&service, "").is_err());
     let source = root.join("sensitive-source-name");
     std::fs::write(&source, b"sensitive-plaintext-content").unwrap();
     veil.add_files(
@@ -233,15 +225,9 @@ fn partial_storage_mutation_worker() {
     logging::configure(Config::new(root.join("logs"))).unwrap();
     let service = veil_service::VeilService::default();
     let path = root.join("sensitive-space-directory");
-    let veil_service::ServiceResponse::Spaces(spaces) = service
-        .execute(veil_service::ServiceRequest::CreateSpace {
-            name: "sensitive-space-name".into(),
-            path: Some(path.clone()),
-        })
-        .unwrap()
-    else {
-        panic!("空间列表")
-    };
+    let spaces =
+        veil_service::space::create::execute(&service, "sensitive-space-name", Some(&path))
+            .unwrap();
     let identity = spaces
         .iter()
         .find(|space| space.name == "sensitive-space-name")
@@ -251,11 +237,7 @@ fn partial_storage_mutation_worker() {
     use std::os::unix::fs::PermissionsExt;
     std::fs::write(path.join("sensitive-file-name"), b"sensitive-content").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let failure = service
-        .execute(veil_service::ServiceRequest::DeleteSpace {
-            id: identity.clone(),
-        })
-        .err();
+    let failure = veil_service::space::delete::execute(&service, &identity).err();
     // 还原权限后才断言，保证测试目录能可靠清理。
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(failure.is_some(), "目录写权限不足时删除必须失败");

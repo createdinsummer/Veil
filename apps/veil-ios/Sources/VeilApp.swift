@@ -707,8 +707,10 @@ struct ContainerFormView: View {
                             // 提交前先做本地校验：密码必填；创建还需名称合法且两次密码一致。
                             guard !password.isEmpty else { validation = "请输入密码"; return }
                             guard !form.isCreate || (!name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && password == confirm) else { validation = "请输入名称并确认两次密码一致"; return }
-                            // Store 报告成功时移除表单持有的密码文本并关闭；普通 String 置空不保证所有内存副本被擦除。
-                            Task { if await store.open(form: form, name: name.trimmingCharacters(in: .whitespacesAndNewlines), password: password) { password = ""; confirm = ""; dismiss() } }
+                            let secret = password
+                            password = ""
+                            confirm = ""
+                            Task { if await store.open(form: form, name: name.trimmingCharacters(in: .whitespacesAndNewlines), password: secret) { dismiss() } }
                         } label: { HStack { Spacer(); Text(form.isCreate ? "创建容器" : "解锁容器"); Spacer(); Image(systemName: "arrow.right") } }.buttonStyle(PrimaryButton()).disabled(store.busy)
                     }.padding(20).background(surface, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).stroke(outline))
                     Label("密码用于本地解锁容器，请妥善保管。", systemImage: "lock").font(.caption).foregroundStyle(.secondary)
@@ -725,6 +727,7 @@ struct ContainerFormView: View {
                 }
             }
             }.background(Color(uiColor: .systemGroupedBackground)).navigationTitle(form.title).navigationBarTitleDisplayMode(.inline)
+                .onDisappear { password = ""; confirm = "" }
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消", action: dismiss).disabled(store.busy) } }
                 .alert("操作未完成", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) { Button("好") { store.error = nil } } message: { Text(store.error ?? "") }
         }

@@ -290,6 +290,10 @@
     "zh": "容器格式错误: {error}",
     "en": "Veil format error: {error}"
   },
+  "error.invalid_session": {
+    "zh": "容器会话已失效，请重新运行 veil shell 解锁",
+    "en": "The session has ended. Run veil shell again to unlock the container."
+  },
   "error.core_work": {
     "zh": "工作区错误: {error}",
     "en": "Work error: {error}"

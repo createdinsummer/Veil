@@ -1,23 +1,202 @@
-//! 会话池持有解锁信息和每个令牌独立的请求状态。只在登记与查找时锁表。
+//! 会话池持有解锁信息和每个令牌独立的请求状态。表锁不跨越业务执行。
 use super::{ContainerView, Resources, ServiceError, Session, TaskState, VeilService};
+use crate::storage::app::AppStore;
 use std::{
     collections::HashMap,
-    sync::{Arc, RwLock},
+    sync::{Arc, RwLock, Weak, mpsc},
+    time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
-/// None 仅供旧协议的匿名入口使用；随机令牌只能选择 Some。
-pub(super) type Key = Option<blake3::Hash>;
+pub(super) type Key = blake3::Hash;
 
 struct Binding<T> {
     session: Arc<Session>,
     tasks: Arc<TaskState>,
     context: T,
+    // 0 秒关闭免密重开，当前会话由客户端在离开时关闭。
+    idle: Option<IdleTimeout>,
+}
+
+struct IdleTimeout {
+    interval: Duration,
+    deadline: Instant,
+    // 文件传输可能在单次 I/O 或租约等待中跨过截止时间。只保护实际传输。
+    transfers: usize,
+}
+
+impl IdleTimeout {
+    fn renew(&mut self, now: Instant) {
+        self.deadline = now + self.interval;
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.transfers == 0 && now >= self.deadline
+    }
+}
+
+impl<T> Binding<T> {
+    fn live(&self, now: Instant) -> bool {
+        self.idle.as_ref().is_none_or(|idle| !idle.expired(now))
+    }
+}
+
+/// 仅由文件传输的协调线程使用，工作线程只借用进度对象。
+pub(crate) struct FileTransfer<'a> {
+    pub(crate) progress: &'a veil_core::progress::Progress,
+    pub(super) renewal: Option<TransferRenewal<'a>>,
+}
+
+impl<'a> FileTransfer<'a> {
+    pub(crate) fn unbound(progress: &'a veil_core::progress::Progress) -> Self {
+        Self {
+            progress,
+            renewal: None,
+        }
+    }
+
+    /// 批次推进和等待共用一个检查点。每半个空闲窗口最多写一次池。
+    pub(crate) fn checkpoint(&mut self) {
+        if let Some(renewal) = &mut self.renewal {
+            let now = Instant::now();
+            if now >= renewal.next {
+                renewal.store.transfer_checkpoint(renewal.key, false);
+                renewal.next = now + renewal.period;
+            }
+        }
+    }
+}
+
+pub(super) struct TransferRenewal<'a> {
+    store: &'a dyn Store,
+    key: Key,
+    next: Instant,
+    period: Duration,
+}
+
+impl Drop for TransferRenewal<'_> {
+    fn drop(&mut self) {
+        // 成功、失败和取消都在这里结束传输，重新开始空闲计时。
+        self.store.transfer_checkpoint(self.key, true);
+    }
 }
 
 struct Registry<T> {
     entries: RwLock<HashMap<Key, Binding<T>>>,
     context: fn() -> T,
+    wake: mpsc::Sender<Instant>,
+}
+
+impl<T> Registry<T> {
+    // 即使定时清理尚未运行，过期令牌和已分发的旧句柄也无法再借用会话。
+    fn with_binding<R>(
+        &self,
+        key: Key,
+        read: impl FnOnce(&Binding<T>) -> R,
+    ) -> Result<R, ServiceError> {
+        let entries = self
+            .entries
+            .read()
+            .map_err(|_| ServiceError::StateUnavailable)?;
+        entries
+            .get(&key)
+            .filter(|b| b.live(Instant::now()))
+            .map(read)
+            .ok_or(ServiceError::NotOpen)
+    }
+
+    fn with_binding_mut<R>(
+        &self,
+        key: Key,
+        update: impl FnOnce(&mut Binding<T>, Instant) -> R,
+    ) -> Result<R, ServiceError> {
+        let mut entries = self
+            .entries
+            .write()
+            .map_err(|_| ServiceError::StateUnavailable)?;
+        let now = Instant::now();
+        entries
+            .get_mut(&key)
+            .filter(|b| b.live(now))
+            .map(|b| update(b, now))
+            .ok_or(ServiceError::NotOpen)
+    }
+
+    // 所有移除路径共享同一套清理。只在表锁内摘除条目，取消任务和释放数据库凭据放到锁外。
+    fn remove_where(
+        &self,
+        mut matches: impl FnMut(&Key, &Binding<T>) -> bool,
+    ) -> Result<(), ServiceError> {
+        let mut entries = self
+            .entries
+            .write()
+            .map_err(|_| ServiceError::StateUnavailable)?;
+        let removed: Vec<_> = entries.extract_if(|key, b| matches(key, b)).collect();
+        if removed.is_empty() {
+            return Ok(());
+        }
+        let mut release: HashMap<_, _> = removed
+            .iter()
+            .map(|(_, b)| (b.session.path(), &b.session))
+            .collect();
+        for other in entries.values() {
+            release.remove(other.session.path());
+        }
+        drop(entries);
+        for (_, binding) in &removed {
+            binding.tasks.cancel_interactive();
+        }
+        for session in release.into_values() {
+            session.release_cache();
+        }
+        Ok(())
+    }
+
+    // 一个池共用一个计时线程。等待期间只保留弱引用，空池不轮询，新增令牌可提前唤醒。
+    fn reap(registry: Weak<Self>, wake: mpsc::Receiver<Instant>) {
+        let mut next: Option<Instant> = None;
+        loop {
+            let Some(end) = next.take() else {
+                let Ok(end) = wake.recv() else { return };
+                next = Some(end);
+                continue;
+            };
+            let wait = end.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                match wake.recv_timeout(wait) {
+                    Ok(added) => {
+                        next = Some(end.min(added));
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+            let Some(pool) = registry.upgrade() else {
+                return;
+            };
+            let now = Instant::now();
+            if pool
+                .remove_where(|_, b| {
+                    let Some(idle) = &b.idle else {
+                        return false;
+                    };
+                    // 传输结束会主动通知下一个截止时间。清理线程只移除，不续期。
+                    if idle.transfers > 0 {
+                        return false;
+                    }
+                    if idle.expired(now) {
+                        return true;
+                    }
+                    next = Some(next.map_or(idle.deadline, |old| old.min(idle.deadline)));
+                    false
+                })
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
 }
 
 impl<T> Drop for Registry<T> {
@@ -34,100 +213,84 @@ impl<T> Drop for Registry<T> {
 
 /// 业务分发无需知道 HTTP 许可等传输层类型。
 pub(super) trait Store: Send + Sync {
-    fn session(&self, key: Key) -> Result<Arc<Session>, ServiceError>;
-    fn active(&self) -> Vec<std::sync::Weak<Session>>;
-    fn install(&self, session: Arc<Session>, tasks: Arc<TaskState>) -> Result<(), ServiceError>;
+    fn begin_file_transfer(
+        &self,
+        key: Key,
+    ) -> Result<(Arc<Session>, Option<TransferRenewal<'_>>), ServiceError>;
+    fn transfer_checkpoint(&self, key: Key, finished: bool);
+    fn peek(&self, key: Key) -> Result<Arc<Session>, ServiceError>;
+    fn contains(&self, key: Key) -> bool;
+    fn active(&self) -> Vec<Weak<Session>>;
     fn close(&self, key: Key, identity: Option<&str>) -> Result<(), ServiceError>;
     fn revoke(&self, identity: &str) -> Result<(), ServiceError>;
 }
 
 impl<T: Send + Sync> Store for Registry<T> {
-    fn active(&self) -> Vec<std::sync::Weak<Session>> {
+    fn contains(&self, key: Key) -> bool {
+        self.with_binding(key, |_| ()).is_ok()
+    }
+
+    fn active(&self) -> Vec<Weak<Session>> {
         let Ok(entries) = self.entries.read() else {
             return Vec::new();
         };
         let mut seen = std::collections::HashSet::new();
+        let now = Instant::now();
         entries
             .values()
-            .filter(|b| seen.insert(b.session.id()))
+            .filter(|b| b.live(now) && seen.insert(b.session.id()))
             .map(|b| Arc::downgrade(&b.session))
             .collect()
     }
-    fn session(&self, key: Key) -> Result<Arc<Session>, ServiceError> {
-        let entries = self
-            .entries
-            .read()
-            .map_err(|_| ServiceError::StateUnavailable)?;
-        entries
-            .get(&key)
-            .map(|b| Arc::clone(&b.session))
-            .ok_or(ServiceError::NotOpen)
+
+    fn begin_file_transfer(
+        &self,
+        key: Key,
+    ) -> Result<(Arc<Session>, Option<TransferRenewal<'_>>), ServiceError> {
+        self.with_binding_mut(key, |b, now| {
+            let renewal = b.idle.as_mut().map(|idle| {
+                idle.transfers += 1;
+                let period = idle.interval / 2;
+                TransferRenewal {
+                    store: self,
+                    key,
+                    next: now + period,
+                    period,
+                }
+            });
+            (Arc::clone(&b.session), renewal)
+        })
     }
 
-    fn install(&self, session: Arc<Session>, tasks: Arc<TaskState>) -> Result<(), ServiceError> {
-        let binding = Binding {
-            session,
-            tasks,
-            context: (self.context)(),
-        };
-        let stale = {
-            let mut entries = self
-                .entries
-                .write()
-                .map_err(|_| ServiceError::StateUnavailable)?;
-            entries.insert(None, binding).filter(|old| {
-                !entries
-                    .values()
-                    .any(|b| b.session.path() == old.session.path())
-            })
-        };
-        if let Some(old) = stale {
-            old.session.release_cache();
-        }
-        Ok(())
+    fn transfer_checkpoint(&self, key: Key, finished: bool) {
+        // 仅更新原条目。手动锁定或改密撤销后，旧任务不能重新创建会话。
+        let _ = self.with_binding_mut(key, |b, now| {
+            if let Some(idle) = &mut b.idle {
+                idle.renew(now);
+                if finished {
+                    idle.transfers -= 1;
+                    if idle.transfers == 0 {
+                        let _ = self.wake.send(idle.deadline);
+                    }
+                }
+            }
+        });
+    }
+
+    fn peek(&self, key: Key) -> Result<Arc<Session>, ServiceError> {
+        self.with_binding(key, |b| Arc::clone(&b.session))
     }
 
     fn close(&self, key: Key, identity: Option<&str>) -> Result<(), ServiceError> {
-        let (removed, last) = {
-            let mut entries = self
-                .entries
-                .write()
-                .map_err(|_| ServiceError::StateUnavailable)?;
-            let Some(binding) = entries.get(&key) else {
-                return Ok(());
-            };
-            if identity.is_some_and(|id| binding.session.id() != id) {
-                return Ok(());
-            }
-            let removed = entries.remove(&key).expect("会话在同一写锁内已确认存在");
-            let last = !entries
-                .values()
-                .any(|b| b.session.path() == removed.session.path());
-            (removed, last)
-        };
-        if key.is_some() {
-            removed.tasks.cancel_interactive();
-        }
-        if last {
-            removed.session.release_cache();
-        }
-        Ok(())
+        self.remove_where(|k, b| *k == key && identity.is_none_or(|id| b.session.id() == id))
     }
 
     fn revoke(&self, identity: &str) -> Result<(), ServiceError> {
-        let removed: Vec<_> = self
-            .entries
-            .write()
-            .map_err(|_| ServiceError::StateUnavailable)?
-            .extract_if(|_, b| b.session.id() == identity)
-            .collect();
-        for (_, binding) in removed {
-            binding.tasks.cancel_interactive();
-        }
-        Ok(())
+        self.remove_where(|_, b| b.session.id() == identity)
     }
 }
 
+/// 每个令牌独立绑定会话、任务状态和调用方提供的上下文。端点没有默认容器。
 pub struct SessionPool<T = ()> {
     registry: Arc<Registry<T>>,
     dispatcher: VeilService,
@@ -141,14 +304,18 @@ impl Default for SessionPool<()> {
 
 impl<T: Clone + Send + Sync + 'static> SessionPool<T> {
     pub fn new(context: fn() -> T) -> Self {
+        let (wake, receiver) = mpsc::channel();
         let registry = Arc::new(Registry {
+            wake,
             entries: Default::default(),
             context,
         });
+        let weak = Arc::downgrade(&registry);
+        std::thread::spawn(move || Registry::reap(weak, receiver));
         let dispatcher = VeilService {
             resources: Arc::new(Resources::new(registry.clone())),
             tasks: Default::default(),
-            key: None,
+            session_key: None,
         };
         Self {
             registry,
@@ -156,7 +323,7 @@ impl<T: Clone + Send + Sync + 'static> SessionPool<T> {
         }
     }
 
-    /// 兼容入口与令牌入口共享同一组后台资源。
+    /// 获取无容器绑定的分发句柄，和各会话共享后台资源。
     pub fn client(&self) -> VeilService {
         self.dispatcher.clone()
     }
@@ -186,6 +353,36 @@ impl<T: Clone + Send + Sync + 'static> SessionPool<T> {
         })
     }
 
+    pub fn create_in_parent(
+        &self,
+        parent: String,
+        name: String,
+        password: String,
+    ) -> Result<(Zeroizing<String>, ContainerView), ServiceError> {
+        self.dispatcher.run("CreateContainer", || {
+            veil_core::logging::remember_sensitive(&password);
+            self.publish(crate::container::create::in_parent(parent, name, password)?)
+        })
+    }
+
+    /// 还原阶段的进度属于端点。还原并解锁成功后才签发独立令牌。
+    pub fn unpack(
+        &self,
+        path: String,
+        space: String,
+        password: String,
+    ) -> Result<(Zeroizing<String>, ContainerView), ServiceError> {
+        self.dispatcher.trace("ImportPackageInSpace", true, || {
+            veil_core::logging::remember_sensitive(&password);
+            self.dispatcher
+                .transfer(veil_core::protocol::Operation::ImportPackage, || {
+                    self.publish(crate::package::unpack::unpack_session(
+                        path, space, password,
+                    )?)
+                })
+        })
+    }
+
     fn publish(
         &self,
         (session, view): (Arc<Session>, ContainerView),
@@ -197,14 +394,31 @@ impl<T: Clone + Send + Sync + 'static> SessionPool<T> {
         {
             return Err(ServiceError::StateUnavailable);
         }
+        let seconds = AppStore::global()?.unlock_cache_seconds()?;
+        let token = self.insert(session, Duration::from_secs(seconds))?;
+        self.dispatcher.resources.garbage.schedule();
+        Ok((token, view))
+    }
+
+    fn insert(
+        &self,
+        session: Arc<Session>,
+        lifetime: Duration,
+    ) -> Result<Zeroizing<String>, ServiceError> {
         let mut bytes = Zeroizing::new([0u8; 32]);
         getrandom::getrandom(&mut *bytes).map_err(|_| ServiceError::StateUnavailable)?;
-        let token = Zeroizing::new(hex::encode(&*bytes));
-        let key = Some(blake3::hash(token.as_bytes()));
+        let token = Zeroizing::new(hex::encode(bytes.as_slice()));
+        let key = blake3::hash(token.as_bytes());
+        let deadline = (!lifetime.is_zero()).then(|| Instant::now() + lifetime);
         let binding = Binding {
             session,
             tasks: Default::default(),
             context: (self.registry.context)(),
+            idle: deadline.map(|deadline| IdleTimeout {
+                interval: lifetime,
+                deadline,
+                transfers: 0,
+            }),
         };
         {
             let mut entries = self
@@ -217,30 +431,42 @@ impl<T: Clone + Send + Sync + 'static> SessionPool<T> {
             };
             slot.insert(binding);
         }
-        self.dispatcher.resources.garbage.schedule();
-        Ok((token, view))
+        if let Some(end) = deadline {
+            let _ = self.registry.wake.send(end);
+        }
+        Ok(token)
     }
 
     pub fn get(&self, token: &str) -> Result<VeilService, ServiceError> {
         self.lookup(token).map(|(service, _)| service)
     }
 
+    /// 被动读取只校验令牌，供后台轮询和订阅使用。
     pub fn lookup(&self, token: &str) -> Result<(VeilService, T), ServiceError> {
-        let key = Some(blake3::hash(token.as_bytes()));
-        let entries = self
-            .registry
-            .entries
-            .read()
-            .map_err(|_| ServiceError::StateUnavailable)?;
-        let b = entries.get(&key).ok_or(ServiceError::NotOpen)?;
-        Ok((
+        let key = blake3::hash(token.as_bytes());
+        self.registry.with_binding(key, |b| self.dispatch(key, b))
+    }
+
+    /// HTTP 前台请求在同一次查表中校验、续期并取得分发句柄。
+    pub fn lookup_and_renew(&self, token: &str) -> Result<(VeilService, T), ServiceError> {
+        let key = blake3::hash(token.as_bytes());
+        self.registry.with_binding_mut(key, |b, now| {
+            if let Some(idle) = &mut b.idle {
+                idle.renew(now);
+            }
+            self.dispatch(key, b)
+        })
+    }
+
+    fn dispatch(&self, key: Key, binding: &Binding<T>) -> (VeilService, T) {
+        (
             VeilService {
                 resources: self.dispatcher.resources.clone(),
-                tasks: b.tasks.clone(),
-                key,
+                tasks: binding.tasks.clone(),
+                session_key: Some(key),
             },
-            b.context.clone(),
-        ))
+            binding.context.clone(),
+        )
     }
 
     pub fn any_context(&self, predicate: impl Fn(&T) -> bool) -> bool {
@@ -264,58 +490,5 @@ impl<T: Clone + Send + Sync + 'static> SessionPool<T> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::session::container_view;
-    use veil_core::metadata::MetaData;
-
-    #[test]
-    fn clients_share_workers_but_keep_separate_tasks_and_sessions() {
-        let root = tempfile::tempdir().unwrap();
-        let pool = SessionPool::default();
-        let meta = MetaData::new("shared".into());
-        let issue = || {
-            let view = container_view(root.path(), &meta);
-            let session = Session::unlocked(
-                root.path().to_owned(),
-                meta.clone(),
-                Zeroizing::new("test".into()),
-                None,
-            );
-            pool.publish((session, view)).unwrap().0
-        };
-        let a = issue();
-        let b = issue();
-        let first = pool.get(&a).unwrap();
-        let second = pool.get(&b).unwrap();
-        assert!(Arc::ptr_eq(&first.resources, &second.resources));
-        assert!(Arc::ptr_eq(&first.resources, &pool.client().resources));
-        assert!(!Arc::ptr_eq(&first.tasks, &second.tasks));
-        assert_eq!(pool.registry.active().len(), 1);
-        assert!(matches!(
-            pool.client().with_session(|_| Ok(())),
-            Err(ServiceError::NotOpen)
-        ));
-
-        // 任务运行期间可关闭自己的令牌，已借出的会话继续有效。
-        first
-            .with_session(|session| {
-                assert!(pool.registry.entries.try_write().is_ok());
-                pool.remove(&a)?;
-                assert_eq!(session.id(), meta.veil_id);
-                assert!(matches!(
-                    first.with_session(|_| Ok(())),
-                    Err(ServiceError::NotOpen)
-                ));
-                second.with_session(|other| {
-                    assert!(!std::ptr::eq(session, other));
-                    assert_eq!(other.id(), session.id());
-                    Ok(())
-                })
-            })
-            .unwrap();
-        assert!(matches!(pool.get(&a), Err(ServiceError::NotOpen)));
-        pool.remove(&b).unwrap();
-        assert!(pool.registry.active().is_empty());
-    }
-}
+#[path = "../tests/session/pool/tests.rs"]
+mod tests;

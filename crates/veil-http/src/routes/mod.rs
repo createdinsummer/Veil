@@ -1,5 +1,5 @@
 //! 本机业务路由按领域组合。所有注册项均继承顶层鉴权、正文限制和实例资源。
-use crate::Session;
+use crate::RequestContext;
 use axum::{
     Json, Router,
     response::{IntoResponse, Response},
@@ -15,7 +15,7 @@ mod settings;
 mod space;
 mod transfer;
 
-type Routes = Router<Arc<Session>>;
+type Routes = Router<Arc<RequestContext>>;
 pub(crate) fn router() -> Routes {
     Router::new()
         .merge(space::routes())

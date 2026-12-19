@@ -11,7 +11,7 @@ rust-version = "1.89"
 veil-protocol = { path = "../veil-protocol" }
 veil-service = { path = "../veil-service" }
 # axum 处理路由及 WebSocket 升级；hyper 对每条连接限制请求头长度与读取时间。
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "json"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "json", "matched-path"] }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 http-body-util = "0.1"

@@ -22,6 +22,7 @@ enum ServiceRoute: String, Sendable {
     case containerCreate = "session/create"
     case containerOpen = "session/open"
     case containerRefresh = "container/refresh"
+    case containerPoll = "container/poll"
     case containerLock = "container/lock"
     case fileCreateDirectory = "file/create_directory"
     case fileDelete = "file/delete"
@@ -31,7 +32,7 @@ enum ServiceRoute: String, Sendable {
     case fileExportStream = "file/export/stream"
     case filePreview = "file/preview"
     case filePreviewExport = "file/preview/export"
-    case packageUnpack = "package/unpack"
+    case packageUnpack = "session/unpack"
     case packagePack = "package/pack"
     case transferProgress = "transfer/progress"
     case transferCancel = "transfer/cancel"
@@ -41,6 +42,20 @@ enum ServiceRoute: String, Sendable {
     case settingsSet = "settings/set"
     case settingsSystem = "settings/system"
     case diagnosticsExportLogs = "diagnostics/export_logs"
+
+    var issuesSession: Bool {
+        self == .containerOpen || self == .containerCreate || self == .packageUnpack
+    }
+
+    var usesSession: Bool {
+        switch self {
+        case .spaceList, .spaceCreate, .spaceSetDefault, .containerRecent,
+             .settingsGet, .settingsSet, .settingsSystem, .diagnosticsExportLogs:
+            return false
+        default:
+            return !issuesSession
+        }
+    }
 }
 
 enum ConflictDirection: String, Encodable, Sendable {
@@ -64,7 +79,7 @@ struct NativeRequest: Encodable, Sendable {
     var space: String? = nil
     /// 名称字段：创建空间/容器时的显示名，或容器内文件路径。
     var name: String? = nil
-    /// 创建/打开/备份密码；会话可能持续持有副本，日志按规则脱敏，不能承诺调用后全部清零。
+    /// 创建/打开/备份密码；仅用于本次认证，请勿记录请求正文。
     var password: String? = nil
     /// 路径字段：解锁容器、导入备份等的本地文件位置。
     var path: String? = nil
@@ -110,12 +125,17 @@ private struct Endpoint: Decodable, Sendable {
     let token: String
 }
 
+/// 令牌已撤销时，调用方只清除对应的会话。
+private struct InvalidSession: LocalizedError {
+    var errorDescription: String? { "容器会话已失效，请重新打开容器" }
+}
+
 /// 成功时按调用处指定的类型解码 data，保留单文件导出的稳定性提示。
 /// 可选偏好和空冲突批次都允许 data 为 null，不能用 decodeIfPresent 判断业务成功。
 private struct Reply<Value: Decodable & Sendable>: Decodable, Sendable {
     let data: Value
     let unstable: Bool
-    private enum Keys: CodingKey { case status, data, unstable, message }
+    private enum Keys: CodingKey { case status, data, unstable, code, message }
 
     /// 校验协议判别字段，失败时只展示服务返回的安全提示。
     /// 入参：decoder 为完整 HTTP 响应；返回值：当前操作的结构化响应。
@@ -129,7 +149,11 @@ private struct Reply<Value: Decodable & Sendable>: Decodable, Sendable {
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: Keys.self)
         switch try fields.decode(String.self, forKey: .status) {
-        case "error": throw ClientError.service(try fields.decode(String.self, forKey: .message))
+        case "error":
+            if try fields.decode(String.self, forKey: .code) == "INVALID_SESSION" {
+                throw InvalidSession()
+            }
+            throw ClientError.service(try fields.decode(String.self, forKey: .message))
         case "ok":
             data = try fields.decode(Value.self, forKey: .data)
             unstable = try fields.decode(Bool.self, forKey: .unstable)
@@ -157,7 +181,7 @@ private struct NotificationFrame: Decodable {
     let data: ClientProgress
 }
 
-/// 一个对象对应一个 Rust 会话。属性初始化后不变，URLSession 支持并发，裸句柄只在析构时释放。
+/// 一个对象对应一个 Rust 服务实例及其会话池。属性初始化后不变，URLSession 支持并发，裸句柄只在析构时释放。
 private final class LocalServer: @unchecked Sendable {
     private let pointer: OpaquePointer
     private let endpoint: Endpoint
@@ -244,11 +268,8 @@ private final class LocalServer: @unchecked Sendable {
         return reply
     }
 
-    /// 订阅单次传输期间的进度变化。连接中断后改用同一端点的快照查询。
-    /// 入参：continuation 为界面消费端；返回值：消费端取消时结束。
-    /// 异常：握手、接收或帧格式失败时降级轮询；停止订阅不会取消业务。
-    /// 注意事项：只保留最新一帧，客户端调用取消或完成时再单独查询最终进度。
-    func subscribe(_ continuation: AsyncStream<ClientProgress>.Continuation, token: String?) async {
+    /// 会话过期时服务端关闭事件流。断线后用同一令牌查询，区分网络故障与会话失效。
+    func subscribe(token: String?, receive: @Sendable (ClientProgress) async -> Void) async throws {
         do {
             let socket = session.webSocketTask(with: try request(route: nil, token: token))
             socket.resume()
@@ -257,14 +278,17 @@ private final class LocalServer: @unchecked Sendable {
                 while !Task.isCancelled {
                     guard case .string(let text) = try await socket.receive() else { throw ClientError.invalidResponse }
                     let frame = try JSONDecoder().decode(NotificationFrame.self, from: Data(text.utf8))
-                    if frame.event == "progress" { continuation.yield(frame.data) }
+                    if frame.event == "progress" { await receive(frame.data) }
                 }
             } onCancel: { socket.cancel(with: .goingAway, reason: nil) }
         } catch {
             while !Task.isCancelled {
-                if let reply = try? await call(NativeRequest(route: .transferProgress), token: token, as: ClientProgress.self) {
-                    continuation.yield(reply.data)
-                }
+                do {
+                    let reply = try await call(NativeRequest(route: .transferProgress), token: token, as: ClientProgress.self)
+                    await receive(reply.data)
+                } catch is InvalidSession {
+                    throw InvalidSession()
+                } catch { /* 暂时断线，继续等待服务。 */ }
                 try? await Task.sleep(for: .milliseconds(250))
             }
         }
@@ -276,56 +300,160 @@ actor ServiceClient {
     private let server = Result { try LocalServer() }
 
     private var token: String?
+    private var suspended: [String: String] = [:]
     private var generation: UInt64 = 0
     private typealias Updates = AsyncStream<ClientProgress>.Continuation
-    private var subscriptions: [UUID: (Updates, Task<Void, Never>)] = [:]
+    private var subscriptions: [UUID: Updates] = [:]
+    private var reader: Task<Void, Never>?
+    private var onSessionEnd: (@MainActor @Sendable () -> Void)?
+
+    deinit { reader?.cancel() }
 
     private func select(_ next: String?) {
+        reader?.cancel()
+        reader = nil
+        onSessionEnd = nil
         token = next
-        for (id, (continuation, reader)) in subscriptions {
-            reader.cancel()
-            startReader(id, continuation)
+        updateReader()
+    }
+
+    /// 当前界面与传输共用事件流。切换令牌会断开旧订阅，后台进度不会延长会话。
+    func observeSessionEnd(_ action: @escaping @MainActor @Sendable () -> Void) async {
+        guard token != nil else { await action(); return }
+        onSessionEnd = action
+        updateReader()
+    }
+
+    private func updateReader() {
+        guard onSessionEnd != nil || !subscriptions.isEmpty else {
+            reader?.cancel()
+            reader = nil
+            return
+        }
+        guard reader == nil else { return }
+        guard let transport = try? server.get() else {
+            for continuation in subscriptions.values { continuation.finish() }
+            subscriptions.removeAll()
+            return
+        }
+        reader = Task { [weak self, token] in
+            do {
+                try await transport.subscribe(token: token) { [weak self] progress in
+                    await self?.publish(progress)
+                }
+            } catch {
+                if !Task.isCancelled { await self?.invalidate(token) }
+            }
         }
     }
 
+    private func publish(_ progress: ClientProgress) {
+        guard !Task.isCancelled else { return }
+        for continuation in subscriptions.values { continuation.yield(progress) }
+    }
+
     private func startReader(_ id: UUID, _ continuation: Updates) {
-        guard let transport = try? server.get() else { continuation.finish(); return }
-        let reader = Task { [token] in await transport.subscribe(continuation, token: token) }
-        subscriptions[id] = (continuation, reader)
+        subscriptions[id] = continuation
+        updateReader()
     }
 
     private func stopReader(_ id: UUID) {
-        subscriptions.removeValue(forKey: id)?.1.cancel()
+        subscriptions.removeValue(forKey: id)
+        updateReader()
+    }
+
+    private func invalidate(_ previous: String?) async {
+        guard let previous, token == previous else { return }
+        let notify = onSessionEnd
+        select(nil)
+        await notify?()
+    }
+
+    private func close(_ value: String) async throws {
+        do {
+            let transport = try server.get()
+            _ = try await Task.detached {
+                try await transport.call(NativeRequest(route: .containerLock), token: value, as: Empty.self)
+            }.value
+        } catch is InvalidSession {
+            // 过期、删除和改密均已撤销会话。
+        }
+    }
+
+    /// 切换时仅按容器 ID 留下令牌，复用前由服务端验证。
+    func suspendSession(for id: String) async throws {
+        generation &+= 1
+        guard let current = token else { return }
+        select(nil)
+        if let old = suspended.updateValue(current, forKey: id), old != current {
+            try await close(old)
+        }
+    }
+
+    func resumeSession(for id: String, path: String) async throws -> ContainerSnapshot? {
+        guard token == nil, let saved = suspended[id] else { return nil }
+        generation &+= 1
+        let issued = generation
+        do {
+            let reply = try await server.get().call(NativeRequest(route: .containerRefresh), token: saved, as: ContainerSnapshot.self)
+            guard generation == issued, suspended[id] == saved else { throw CancellationError() }
+            suspended[id] = nil
+            guard reply.data.id == id, reply.data.path == path else {
+                try await close(saved)
+                return nil
+            }
+            select(saved)
+            return reply.data
+        } catch is InvalidSession {
+            if suspended[id] == saved { suspended[id] = nil }
+            return nil
+        }
+    }
+
+    /// 手动锁定、关闭免密或删除容器前，释放相关令牌及其持有的容器租约。
+    func discardSessions(for ids: [String]? = nil, includeCurrent: Bool = false) async throws {
+        var values = (ids ?? Array(suspended.keys)).compactMap { suspended.removeValue(forKey: $0) }
+        if includeCurrent {
+            generation &+= 1
+            if let token { values.append(token) }
+            select(nil)
+        }
+        // 第一次等待前已清空本地令牌。一个关闭请求失败也要尝试撤销其余会话。
+        var failure: Error?
+        for value in values {
+            do { try await close(value) } catch { failure = error }
+        }
+        if let failure { throw failure }
     }
 
     /// 发送业务指令，隔离界面 Task 的取消，防止提前撤销仍在使用的文件授权。
     /// 入参：request 为业务命令；type 为 data 的目标类型；返回值：成功响应。
-    /// 异常：初始化、传输或业务失败交 AppLog 处理。取消文件传输需显式发送 cancel_transfer。
+    /// 异常：初始化、传输或业务失败交 AppLog 处理。取消文件传输需显式调用 transfer/cancel。
     private func perform<T: Decodable & Sendable>(_ request: NativeRequest, as type: T.Type) async throws -> Reply<T> {
+        let previous = token
         do {
             let transport = try server.get()
-            let previous = token
-            let opening = request.route == .containerOpen || request.route == .containerCreate
-            if opening || request.route == .containerLock { generation &+= 1 }
-            let issued = generation
-            if opening {
+            if request.route.issuesSession {
+                generation &+= 1
+                let issued = generation
                 let reply = try await Task.detached {
                     try await transport.call(request, token: nil, as: Opened<T>.self)
                 }.value
                 let next = reply.data.token
                 guard generation == issued else {
-                    _ = try? await transport.call(NativeRequest(route: .containerLock), token: next, as: Empty.self)
+                    try? await close(next)
                     throw CancellationError()
                 }
                 select(next)
-                if let previous {
-                    _ = try? await transport.call(NativeRequest(route: .containerLock), token: previous, as: Empty.self)
-                }
+                if let previous { try? await close(previous) }
                 return Reply(data: reply.data.container, unstable: reply.unstable)
             }
-            let reply = try await Task.detached { try await transport.call(request, token: previous, as: type) }.value
-            if request.route == .containerLock, token == previous { select(nil) }
-            return reply
+            let selected = request.route.usesSession ? previous : nil
+            return try await Task.detached { try await transport.call(request, token: selected, as: type) }.value
+        } catch is InvalidSession {
+            // 迟到的失败响应不能清除另一次解锁取得的令牌。
+            await invalidate(previous)
+            throw InvalidSession()
         } catch { throw AppLog.recorded(error) }
     }
 
@@ -337,6 +465,10 @@ actor ServiceClient {
 
     /// 执行无返回值操作；失败上抛，需要导出稳定性标记时使用 exportWithStatus。
     func execute(_ request: NativeRequest) async throws {
+        if request.route == .containerLock {
+            try await discardSessions(for: [], includeCurrent: true)
+            return
+        }
         _ = try await perform(request, as: Empty.self)
     }
 
@@ -350,7 +482,7 @@ actor ServiceClient {
         (try? await json(NativeRequest(route: .transferCancel))) ?? false
     }
 
-    /// 返回可随界面任务取消的订阅，每个订阅独占一个 WebSocket。
+    /// 返回可随界面任务取消的订阅，多个订阅共享当前会话的 WebSocket。
     /// 注意事项：使用者结束遍历会取消接收任务；启动失败产生空流，业务调用仍会报告错误。
     nonisolated func progressUpdates() -> AsyncStream<ClientProgress> {
         AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in

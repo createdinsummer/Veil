@@ -110,8 +110,8 @@ struct ContentView: View {
                     .buttonStyle(VeilIconButtonStyle()).help("刷新").disabled(!store.canBrowse)
                 Button(action: exportErrorLogs) { Image(systemName: "arrow.up.doc") }
                     .buttonStyle(VeilIconButtonStyle()).help("导出错误日志…").accessibilityLabel("导出错误日志")
-                Button { Task { await store.lock(forgetPassword: true) } } label: { Label("锁定", systemImage: "lock") }
-                    .buttonStyle(VeilPlainButtonStyle()).help("锁定容器并清除免密密码")
+                Button { Task { await store.lock(forgetSessions: true) } } label: { Label("锁定", systemImage: "lock") }
+                    .buttonStyle(VeilPlainButtonStyle()).help("锁定并结束本客户端的所有会话")
             } else {
                 Label("本地模式", systemImage: "lock").font(.system(size: 11)).foregroundStyle(VeilTheme.muted)
                 Menu {
@@ -492,7 +492,7 @@ private struct HomeView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("\(store.activeSpace?.name ?? "本机")的容器").font(.system(size: 15, weight: .semibold))
                             Text(store.unlockCacheSeconds > 0
-                                 ? "选择容器打开，\(store.unlockCacheDescription)内重开无需密码"
+                                 ? "空闲未满 \(store.unlockCacheDescription) 可免密重开"
                                  : "选择容器并输入密码打开").font(.system(size: 11)).foregroundStyle(VeilTheme.muted)
                         }
                         Spacer()
@@ -509,7 +509,7 @@ private struct HomeView: View {
                         EmptyView()
                     } else if let space = store.activeSpace, !space.containers.isEmpty {
                         LazyVGrid(columns: columns, spacing: 12) {
-                            // 每轮一个当前空间已登记容器；点击把该摘要交给 Store 决定复用密码还是显示解锁表单。
+                            // 每轮一个当前空间已登记容器；点击把该摘要交给 Store 决定复用会话还是显示解锁表单。
                             ForEach(space.containers) { item in
                                 ContainerCard(name: item.name, subtitle: "本机 / \(space.name)") { Task { await store.chooseContainer(item) } }.help(item.path)
                             }

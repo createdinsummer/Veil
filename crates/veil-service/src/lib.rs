@@ -18,8 +18,7 @@
 //!   访问凭证的本机回环端点跨进程查询任务存活状态，供租约回收判定持有者
 //!   是否已退出。
 //!
-//! 对外公开的核心类型：VeilService（会话协议入口）、ContainerOperation 与
-//! ContainerOperationResult（容器操作请求/结果）、ExecutionService 与
+//! 对外公开的核心类型：SessionPool（会话池）、VeilService（请求分发）、ExecutionService 与
 //! ExecutionEndpoint（执行身份与状态查询）。
 
 // 业务入口按对象查找，子模块直接承接功能及单元测试。
@@ -46,21 +45,16 @@ pub mod storage;
 pub mod veil_ops;
 pub mod work;
 
-// 既有 Rust API 和带标签协议的兼容路径。独立 HTTP 路由直接使用上方功能模块。
+// 共享的命令计划、容器操作与空间管理。
 pub mod commands;
 pub mod hints;
-pub mod operations;
-pub mod protocol;
 pub mod spaces;
 pub mod workflow;
 pub use file::{compare as comparison, import};
 
 // 常用入口类型的便捷再导出；其他操作和存储类型仍可通过公开模块访问，并非只允许使用这几组。
 pub use execution::{ExecutionEndpoint, ExecutionServer, ExecutionService};
-pub use operations::{ContainerOperation, ContainerOperationResult};
-pub use session::{
-    ContainerView, FileView, ServiceError, ServiceRequest, ServiceResponse, VeilService,
-};
+pub use session::{ContainerView, FileView, ServiceError, SessionPool, VeilService};
 
 // 这些模块是服务实现依赖的核心能力，不包含界面适配逻辑。
 use veil_core::{error, file_ops, fsutil, jsonc, metadata, version};

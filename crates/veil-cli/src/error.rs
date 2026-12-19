@@ -39,6 +39,7 @@ pub enum ErrorCode {
     // ---- 2000-2999：密码错误（默认退出码 1）----
     PasswordMismatch = 2001,
     PasswordEmpty = 2002,
+    InvalidSession = 2003,
 
     // ---- 3000-3999：文件添加错误 / 4000-4999：配置错误 ----
     AddSourceNotFound = 3001,
@@ -156,6 +157,9 @@ impl ErrorCode {
             }
             Self::PasswordMismatch => {
                 Self::define(value, "PASSWORD_MISMATCH", "error.password_mismatch", 1)
+            }
+            Self::InvalidSession => {
+                Self::define(value, "INVALID_SESSION", "error.invalid_session", 1)
             }
             Self::PasswordEmpty => Self::define(value, "PASSWORD_EMPTY", "error.password_empty", 1),
             Self::AddSourceNotFound => {

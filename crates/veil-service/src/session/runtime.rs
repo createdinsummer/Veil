@@ -2,7 +2,7 @@
 use super::{ServiceError, VeilService};
 use veil_core::protocol::Operation;
 impl VeilService {
-    /// 兼容公开 API，分发到当前令牌的传输资源。
+    /// 读取当前请求目标的传输进度。
     pub fn transfer_progress(&self) -> veil_core::progress::Snapshot {
         crate::transfer::progress::execute(&self.tasks.progress)
     }
@@ -85,6 +85,20 @@ impl VeilService {
         );
     }
 
+    /// 未绑定的请求不能占用端点的进度槽。交互任务登记队列后再借用会话，
+    /// 确保在登记期间撤销的令牌不会留下无人能够处理的冲突。
+    pub(crate) fn session_transfer<T>(
+        &self,
+        label: &'static str,
+        operation: Operation,
+        work: impl FnOnce() -> Result<T, ServiceError>,
+    ) -> Result<T, ServiceError> {
+        self.trace(label, true, || {
+            self.session_key.ok_or(ServiceError::NotOpen)?;
+            self.transfer(operation, work)
+        })
+    }
+
     /// 只负责进度生命周期，避免跨传输持有会话互斥量。失败和协作取消使用不同终态。
     pub(crate) fn transfer<T>(
         &self,
@@ -121,7 +135,7 @@ impl VeilService {
         // 串行检查 + 登记：两个传输同时开始时只有第一个能拿到进度槽。
         let _serial = self
             .tasks
-            .serial
+            .progress_start
             .lock()
             .map_err(|_| ServiceError::StateUnavailable)?;
         let snapshot = self.tasks.progress.snapshot();

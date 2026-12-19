@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 pub(super) struct Client {
     server: veil_http::Server,
     runtime: Runtime,
+    session: Option<Zeroizing<String>>,
 }
 
 /// 传输失败不得将含口令的 JSON、认证头或响应正文附到 CLI 的错误日志。
@@ -41,6 +42,7 @@ impl Client {
     pub(super) fn new() -> Result<Self> {
         Ok(Self {
             server: veil_http::Server::start()?,
+            session: None,
             runtime: Builder::new_current_thread().enable_all().build()?,
         })
     }
@@ -77,10 +79,16 @@ impl Client {
             hyper::header::HeaderValue::from_str(&format!("Bearer {}", self.server.token()))
                 .map_err(transport_error)?;
         credential.set_sensitive(true);
-        let message = hyper::Request::post(route)
+        let mut request = hyper::Request::post(route)
             .header("host", address.to_string())
             .header("authorization", credential)
-            .header("content-type", "application/json")
+            .header("content-type", "application/json");
+        if let Some(token) = &self.session {
+            let mut value = hyper::header::HeaderValue::from_str(token).map_err(transport_error)?;
+            value.set_sensitive(true);
+            request = request.header(SESSION_HEADER, value);
+        }
+        let message = request
             .body(Full::new(Bytes::from_owner(body)))
             .map_err(transport_error)?;
         let socket = TcpStream::connect(address).await?;
@@ -116,7 +124,7 @@ impl Client {
     /// 注意事项：对已展示的同一批只提交一次。用户放弃时由外层请求取消，不能提交部分选择。
     async fn control(&self, direction: Direction, policy: &mut ConflictPolicy) -> Result<()> {
         let snapshot: Snapshot = self.call(TRANSFER_PROGRESS, Empty {}).await?;
-        super::transfer::progress(snapshot);
+        super::transfer::progress(&snapshot);
         let Some(ConflictBatch { id, conflicts, .. }) = self
             .call::<Option<ConflictBatch>>(TRANSFER_CONFLICTS, Conflicts { direction })
             .await?
@@ -182,6 +190,27 @@ impl CliContainer {
         &self.container.directory
     }
 
+    /// 交互命令只解锁一次。后续业务和传输控制共享同一令牌，退出时随端点一起释放。
+    pub(super) fn open_session(mut self, password: &str) -> Result<Client> {
+        #[derive(serde::Deserialize)]
+        struct Opened {
+            token: String,
+        }
+        let path = self
+            .directory()
+            .to_str()
+            .ok_or_else(|| VeilError::WorkError("无法表示容器目录路径".into()))?;
+        let opened: Opened = self.client.command(
+            SESSION_OPEN,
+            OpenContainer {
+                path: path.into(),
+                password: password.into(),
+            },
+        )?;
+        self.client.session = Some(Zeroizing::new(opened.token));
+        Ok(self.client)
+    }
+
     /// 仅借用实例内的定位令牌，本次使用的口令随编码参数清零。
     fn credentials(&self, password: &str) -> Credentials {
         Credentials {
@@ -195,7 +224,7 @@ impl CliContainer {
         self.client
             .command(CONTAINER_INFO, self.credentials(password))
     }
-    /// 取得目录树和交互终端需要的只读信息。
+    /// 取得目录树所需的只读信息。
     pub(super) fn read_meta(&self, password: &str) -> Result<MetadataView> {
         self.client
             .command(CONTAINER_METADATA, self.credentials(password))
@@ -264,17 +293,19 @@ impl CliContainer {
         destination: Option<&str>,
         policy: &mut ConflictPolicy,
     ) -> Result<TransferResult> {
-        self.transfer(
-            FILE_IMPORT_MAPPED,
-            ImportMapped {
-                id: self.container.id.clone(),
-                password: password.into(),
-                source: source.into(),
-                destination: destination.map(Into::into),
-            },
-            Direction::Import,
-            policy,
-        )
+        self.client
+            .transfer(
+                FILE_IMPORT_MAPPED,
+                ImportMapped {
+                    id: self.container.id.clone(),
+                    password: password.into(),
+                    source: source.into(),
+                    destination: destination.map(Into::into),
+                },
+                Direction::Import,
+                policy,
+            )
+            .map(|(result, _)| result)
     }
     /// 使用导出方向的冲突队列，目标位置由服务复核。
     pub(super) fn export(
@@ -284,42 +315,46 @@ impl CliContainer {
         destination: &str,
         policy: &mut ConflictPolicy,
     ) -> Result<TransferResult> {
-        self.transfer(
-            FILE_EXPORT_MAPPED,
-            ExportMapped {
-                id: self.container.id.clone(),
-                password: password.into(),
-                name: name.into(),
-                destination: destination.into(),
-            },
-            Direction::Export,
-            policy,
-        )
+        self.client
+            .transfer(
+                FILE_EXPORT_MAPPED,
+                ExportMapped {
+                    id: self.container.id.clone(),
+                    password: password.into(),
+                    name: name.into(),
+                    destination: destination.into(),
+                },
+                Direction::Export,
+                policy,
+            )
+            .map(|(result, _)| result)
     }
-
+}
+impl Client {
     /// 主请求只提交一次。进度及决议使用其他连接，决定中止时先请求取消，再返回用户选择。
-    fn transfer(
+    pub(super) fn transfer<T: DeserializeOwned>(
         &self,
         route: &'static str,
         params: impl serde::Serialize,
         direction: Direction,
         policy: &mut ConflictPolicy,
-    ) -> Result<TransferResult> {
-        self.client.runtime.block_on(async {
-            let main = self.client.call(route, params);
+    ) -> Result<(T, Option<Snapshot>)> {
+        self.runtime.block_on(async {
+            let main = self.call(route, params);
             tokio::pin!(main);
             loop {
                 tokio::select! {
                     result = &mut main => {
                         // 最后一次查询只用于刷新终端，不能把已完成的传输改判为失败。
-                        if let Ok(snapshot) = self.client.call(TRANSFER_PROGRESS,Empty{}).await {
+                        let progress = self.call::<Snapshot>(TRANSFER_PROGRESS, Empty {}).await.ok();
+                        if let Some(snapshot) = &progress {
                             super::transfer::progress(snapshot);
                         }
-                        return result;
+                        return result.map(|value| (value, progress));
                     }
                     _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                        if let Err(cause) = self.client.control(direction, policy).await {
-                            let _ = self.client.call::<bool>(TRANSFER_CANCEL,Empty{}).await;
+                        if let Err(cause) = self.control(direction, policy).await {
+                            let _ = self.call::<bool>(TRANSFER_CANCEL,Empty{}).await;
                             return Err(cause);
                         }
                     }
@@ -357,6 +392,7 @@ fn command_error(code: &str, message: String, path: Option<String>) -> CommandEr
         "LINK_INVALID_EXTENSION" => LinkInvalidExtension,
         "PACK_OUTPUT_EXISTS" => PackOutputExists,
         "PASSWORD_EMPTY" => PasswordEmpty,
+        "INVALID_SESSION" => InvalidSession,
         "INVALID_HINT_LEVEL" => ConfigInvalidLevel,
         "CREATE_FAILED" => InitWorkCreateFailed,
         "LINK_REGISTRATION_FAILED" => InitLinkRegistrationFailed,

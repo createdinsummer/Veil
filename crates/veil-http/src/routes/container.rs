@@ -13,7 +13,6 @@ pub(super) fn routes() -> Routes {
             endpoint(Mode::Command, resolve_prepare),
         )
         .route(CONTAINER_REGISTER, endpoint(Mode::Command, register))
-        .route(CONTAINER_CREATE, endpoint(Mode::Regular, create))
         .route(
             CONTAINER_CREATE_PREPARE,
             endpoint(Mode::Command, create_prepare),
@@ -22,9 +21,9 @@ pub(super) fn routes() -> Routes {
             CONTAINER_CREATE_COMMIT,
             endpoint(Mode::Command, create_commit),
         )
-        .route(CONTAINER_OPEN, endpoint(Mode::Regular, open))
         .route(CONTAINER_LOCK, endpoint(Mode::Concurrent, lock))
         .route(CONTAINER_REFRESH, endpoint(Mode::Concurrent, refresh))
+        .route(CONTAINER_POLL, endpoint(Mode::Concurrent, refresh))
         .route(CONTAINER_INFO, endpoint(Mode::Command, info))
         .route(CONTAINER_METADATA, endpoint(Mode::Command, metadata))
         .route(
@@ -59,15 +58,6 @@ fn register(service: &VeilService, input: RegisterContainer) -> Outcome {
     )?))
 }
 
-fn create(service: &VeilService, input: CreateContainer) -> Outcome {
-    Ok(success(api::create::execute(
-        service,
-        input.space,
-        input.name,
-        input.password.into_string(),
-    )?))
-}
-
 fn create_prepare(service: &VeilService, input: PrepareCreate) -> Outcome {
     Ok(success(api::create::prepare(
         service,
@@ -87,14 +77,6 @@ fn create_commit(service: &VeilService, input: Credentials) -> Outcome {
         service,
         &input.id,
         &input.password,
-    )?))
-}
-
-fn open(service: &VeilService, input: OpenContainer) -> Outcome {
-    Ok(success(api::open::execute(
-        service,
-        input.path,
-        input.password.into_string(),
     )?))
 }
 

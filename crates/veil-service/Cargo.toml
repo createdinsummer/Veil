@@ -33,8 +33,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 错误类型派生：服务层各模块的结构化错误枚举。
 thiserror = "2"
-# 枚举变体名派生：ServiceRequest 日志标签自动生成（仅编译期宏，无运行时依赖）。
-strum = { version = "0.27", default-features = false, features = ["derive"] }
 # 目录递归遍历：导入文件时展开本地目录树。
 walkdir = "2"
 # 敏感数据擦除：清理显式使用 Zeroizing/zeroize 的自有缓冲，不覆盖所有口令副本。

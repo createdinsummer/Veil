@@ -4,7 +4,7 @@
 //! 依赖能力：VeilService 请求/响应、临时 HOME、子进程和文件系统。
 //! 业务目标：确认桌面端所依赖的业务链路在隔离本机配置下能够衔接完成。
 use std::path::Path;
-use veil_service::{ServiceError, ServiceRequest, ServiceResponse, VeilService};
+use veil_service::{ServiceError, SessionPool};
 
 #[test]
 /// 验证桌面端服务在隔离 HOME 中完成空间、容器和文件的主要工作流。
@@ -41,20 +41,14 @@ fn desktop_flow_worker() {
     #[cfg(debug_assertions)]
     veil_core::kdf::enable_fast_test_kdf();
     let root = Path::new(&root);
-    let service = VeilService::default();
+    let pool = SessionPool::default();
+    let service = pool.client();
     let selected_directory = root.join("自选空间目录");
     std::fs::create_dir(&selected_directory).unwrap();
     std::fs::write(selected_directory.join("已有文件.txt"), b"keep").unwrap();
-    let spaces = match service
-        .execute(ServiceRequest::CreateSpace {
-            name: "工作文件".into(),
-            path: Some(selected_directory.clone()),
-        })
-        .unwrap()
-    {
-        ServiceResponse::Spaces(spaces) => spaces,
-        _ => panic!("预期返回空间列表"),
-    };
+    let spaces =
+        veil_service::space::create::execute(&service, "工作文件", Some(&selected_directory))
+            .unwrap();
     assert_eq!(
         Path::new(&spaces.iter().find(|s| s.name == "工作文件").unwrap().path),
         selected_directory.canonicalize().unwrap()
@@ -63,39 +57,18 @@ fn desktop_flow_worker() {
         std::fs::read(selected_directory.join("已有文件.txt")).unwrap(),
         b"keep"
     );
-    assert!(
-        service
-            .execute(ServiceRequest::CreateSpace {
-                name: "工作文件".into(),
-                path: None,
-            })
-            .is_err()
-    );
+    assert!(veil_service::space::create::execute(&service, "工作文件", None).is_err());
     for path in [
         selected_directory.clone(),
         root.join("自选空间目录/已有文件.txt"),
         "relative".into(),
     ] {
-        assert!(
-            service
-                .execute(ServiceRequest::CreateSpace {
-                    name: "无效目录".into(),
-                    path: Some(path),
-                })
-                .is_err()
-        );
+        assert!(veil_service::space::create::execute(&service, "无效目录", Some(&path)).is_err());
     }
-    let created = match service
-        .execute(ServiceRequest::CreateInSpace {
-            space: "工作文件".into(),
-            name: "个人文件".into(),
-            password: "password".into(),
-        })
-        .unwrap()
-    {
-        ServiceResponse::Container(view) => view,
-        _ => panic!("预期返回容器"),
-    };
+    let (token, created) = pool
+        .create("工作文件".into(), "个人文件".into(), "password".into())
+        .unwrap();
+    let service = pool.get(&token).unwrap();
     let container_path = created.path.clone();
     assert_eq!(
         Path::new(&container_path).parent().unwrap(),
@@ -103,60 +76,40 @@ fn desktop_flow_worker() {
     );
     let source = root.join("note.txt");
     std::fs::write(&source, b"hello").unwrap();
-    let request = || ServiceRequest::ImportSessionFiles {
-        sources: vec![source.display().to_string()],
-        directory: String::new(),
+    let request = || {
+        veil_service::file::import::execute(
+            &service,
+            vec![source.display().to_string()],
+            String::new(),
+        )
     };
-    let view = match service.execute(request()).unwrap() {
-        ServiceResponse::Container(view) => view,
-        _ => panic!("预期返回容器"),
-    };
+    let view = request().unwrap();
     assert_eq!(view.files.len(), 1);
     assert_eq!(view.files[0].category, "document");
     assert_eq!(view.files[0].preview_mime, Some("text/plain"));
     assert_eq!(view.files[0].version, 1);
     std::fs::write(&source, b"changed").unwrap();
     assert!(matches!(
-        service.execute(request()),
+        request(),
         Err(ServiceError::ImportFileFailed {
             source: veil_core::error::VeilError::FileAlreadyExists(_),
             ..
         })
     ));
-    match service
-        .execute(ServiceRequest::PreviewSessionFile {
-            name: "note.txt".into(),
-        })
-        .unwrap()
-    {
-        ServiceResponse::Preview(bytes) | ServiceResponse::PreviewUnstable(bytes) => {
-            assert_eq!(bytes, b"hello")
-        }
-        _ => panic!("预期返回文件内容"),
-    }
+    let (bytes, _) = veil_service::file::preview::memory(&service, "note.txt").unwrap();
+    assert_eq!(bytes, b"hello");
     let output = root.join("output.txt");
     std::fs::write(&output, b"keep").unwrap();
     assert!(
-        service
-            .execute(ServiceRequest::ExportSessionFile {
-                name: "note.txt".into(),
-                destination: output.display().to_string()
-            })
+        veil_service::file::export::execute(&service, "note.txt", &output.display().to_string())
             .is_err()
     );
     assert_eq!(std::fs::read(&output).unwrap(), b"keep");
     std::fs::remove_file(&output).unwrap();
-    service
-        .execute(ServiceRequest::ExportSessionFile {
-            name: "note.txt".into(),
-            destination: output.display().to_string(),
-        })
+    veil_service::file::export::execute(&service, "note.txt", &output.display().to_string())
         .unwrap();
     assert_eq!(std::fs::read(output).unwrap(), b"hello");
-    let listed = match service.execute(ServiceRequest::ListSpaces).unwrap() {
-        ServiceResponse::Spaces(spaces) => spaces,
-        _ => panic!("预期返回空间列表"),
-    };
+    let listed = veil_service::space::list::execute(&service).unwrap();
     let work = listed.iter().find(|s| s.name == "工作文件").unwrap();
     assert_eq!(work.containers.len(), 1);
     assert_eq!(work.containers[0].path, container_path);
@@ -179,18 +132,9 @@ fn desktop_flow_worker() {
     let source_read = veil_service::storage::locks::LockManager::new(&container_path, "password")
         .acquire_container(veil_service::storage::locks::LockMode::Read)
         .unwrap();
-    service
-        .execute(ServiceRequest::MoveContainer {
-            id: &created.id,
-            target_space: &default.id,
-            password: "password",
-        })
-        .unwrap();
+    veil_service::container::copy::execute(&service, &created.id, &default.id, "password").unwrap();
     assert!(Path::new(&container_path).join("veil.db").is_file());
-    let listed = match service.execute(ServiceRequest::ListSpaces).unwrap() {
-        ServiceResponse::Spaces(spaces) => spaces,
-        _ => panic!("预期空间列表"),
-    };
+    let listed = veil_service::space::list::execute(&service).unwrap();
     let copied = &listed
         .iter()
         .find(|s| s.id == default.id)
@@ -221,25 +165,19 @@ fn desktop_flow_worker() {
         .unwrap();
     target_write.release().unwrap();
     source_read.release().unwrap();
-    assert!(
-        matches!(service.execute(ServiceRequest::RefreshContainer).unwrap(),ServiceResponse::Container(view) if view.path==container_path)
+    assert_eq!(
+        veil_service::container::refresh::execute(&service)
+            .unwrap()
+            .path,
+        container_path
     );
-    let recents = match service.execute(ServiceRequest::ListRecents).unwrap() {
-        ServiceResponse::Recents(r) => r,
-        _ => panic!("预期最近记录"),
-    };
+    let recents = veil_service::container::recent::execute(&service).unwrap();
     assert!(recents.iter().any(|r| r.id == created.id));
-    service
-        .execute(ServiceRequest::RemoveSessionPath {
-            name: "note.txt".into(),
-        })
-        .unwrap();
+    veil_service::file::delete::execute(&service, "note.txt").unwrap();
     assert_eq!(copied_db.metadata().unwrap().files.len(), 1);
-    service.execute(ServiceRequest::LockContainer).unwrap();
+    veil_service::container::lock::execute(&service).unwrap();
     assert!(matches!(
-        service.execute(ServiceRequest::PreviewSessionFile {
-            name: "note.txt".into()
-        }),
+        veil_service::file::preview::memory(&service, "note.txt"),
         Err(ServiceError::NotOpen)
     ));
 }

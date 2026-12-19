@@ -1,24 +1,23 @@
-//! 管理实例的解锁快照、生命周期锁、传输资源与计划槽。兼容请求只在 legacy 中转换。
+//! 管理实例的解锁快照、生命周期锁、传输资源与计划槽。
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 mod command;
 mod pool;
+pub(crate) use pool::FileTransfer;
 pub use pool::SessionPool;
 mod error;
 mod garbage;
-mod legacy;
 mod runtime;
 mod view;
 pub(crate) use command::{Plan, invalid_plan};
 pub use error::ServiceError;
 pub(crate) use garbage::GarbageCollectionQueue;
-pub use legacy::{ServiceRequest, ServiceResponse};
 pub use view::{ContainerView, FileView};
 pub(crate) use view::{container_view, file_kind};
 
-// 保留原会话模块的公开类型路径，命令行、管线和原生客户端共用同一份协议定义。
+// 命令行、管线和原生客户端共用冲突决议类型。
 pub use veil_protocol::{SessionImportAction, SessionImportResolution};
 
 /// 分发句柄。客户端选择令牌只改变请求目标，不创建新的后台线程。
@@ -26,7 +25,8 @@ pub use veil_protocol::{SessionImportAction, SessionImportResolution};
 pub struct VeilService {
     pub(crate) resources: Arc<Resources>,
     pub(crate) tasks: Arc<TaskState>,
-    key: pool::Key,
+    // 未绑定的分发句柄仅处理空间、设置、终端计划等请求。
+    session_key: Option<pool::Key>,
 }
 
 pub(crate) struct Resources {
@@ -48,7 +48,7 @@ impl Resources {
 #[derive(Default)]
 pub(crate) struct TaskState {
     pub(crate) progress: veil_core::progress::Progress,
-    pub(crate) serial: Mutex<()>,
+    progress_start: Mutex<()>,
     pub(crate) imports: crate::transfer::driver::ConflictSlot<crate::import_pipeline::Work>,
     pub(crate) exports: crate::transfer::driver::ConflictSlot<crate::export_pipeline::Work>,
     plan: Mutex<Option<(String, command::Plan)>>,
@@ -146,13 +146,36 @@ impl VeilService {
         crate::execution::ExecutionService::global()?.listen()
     }
 
+    /// 已建立的事件流也必须在令牌失效时停止。端点级订阅不绑定容器。
+    pub fn session_ended(&self) -> bool {
+        self.session_key
+            .is_some_and(|key| !self.resources.sessions.contains(key))
+    }
+
     /// 取得一次会话引用，释放池锁后再分发，业务全程借用同一个会话。
     pub(crate) fn with_session<R>(
         &self,
         work: impl FnOnce(&Session) -> Result<R, ServiceError>,
     ) -> Result<R, ServiceError> {
-        let session = self.resources.sessions.session(self.key)?;
+        let key = self.session_key.ok_or(ServiceError::NotOpen)?;
+        let session = self.resources.sessions.peek(key)?;
         work(&session)
+    }
+
+    /// 文件导入、导出和加密备份导出期间保护会话，传输结束后释放。
+    pub(crate) fn with_file_session<R>(
+        &self,
+        work: impl FnOnce(&Session, &mut FileTransfer<'_>) -> Result<R, ServiceError>,
+    ) -> Result<R, ServiceError> {
+        let key = self.session_key.ok_or(ServiceError::NotOpen)?;
+        let (session, renewal) = self.resources.sessions.begin_file_transfer(key)?;
+        work(
+            &session,
+            &mut FileTransfer {
+                progress: &self.tasks.progress,
+                renewal,
+            },
+        )
     }
 
     pub(crate) fn run_session<R>(
@@ -163,46 +186,17 @@ impl VeilService {
         self.run(label, || self.with_session(work))
     }
 
-    /// 只有旧协议可替换匿名会话。先检查目标再执行，避免拒绝请求前已创建磁盘文件。
-    pub(crate) fn install(
-        &self,
-        open: impl FnOnce() -> Result<(Arc<Session>, ContainerView), ServiceError>,
-    ) -> Result<ContainerView, ServiceError> {
-        if self.key.is_some() {
-            return Err(ServiceError::InvalidInput("请另建会话"));
-        }
-        let _change = self
-            .tasks
-            .serial
-            .lock()
-            .map_err(|_| ServiceError::StateUnavailable)?;
-        let (session, view) = open()?;
-        self.resources
-            .sessions
-            .install(session, self.tasks.clone())?;
-        self.resources.garbage.schedule();
-        Ok(view)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_fixture(&self, session: Arc<Session>) {
-        self.resources
-            .sessions
-            .install(session, self.tasks.clone())
-            .unwrap()
-    }
-
     pub(crate) fn revoke(&self, id: &str) -> Result<(), ServiceError> {
         self.resources.sessions.revoke(id)
     }
 
     pub(crate) fn close(&self, identity: Option<&str>) -> Result<(), ServiceError> {
-        let _change = self
-            .tasks
-            .serial
-            .lock()
-            .map_err(|_| ServiceError::StateUnavailable)?;
-        self.resources.sessions.close(self.key, identity)
+        match self.session_key {
+            Some(key) => self.resources.sessions.close(key, identity),
+            // 删除未打开的容器无需关闭任何会话。
+            None if identity.is_some() => Ok(()),
+            None => Err(ServiceError::NotOpen),
+        }
     }
 }
 
@@ -251,7 +245,7 @@ pub(crate) fn space_lock_for_selector(selector: &str) -> Result<Vec<std::fs::Fil
     Ok(store.acquire_space_shared_lock(&space_id)?)
 }
 
-/// 先核对空间路径，再按容器身份关闭。关闭时复核身份，防止误关刚切换的兼容会话。
+/// 先核对空间路径，再按容器身份关闭。仅关闭请求令牌对应的会话。
 pub(crate) fn lock_if_space_open(
     service: &VeilService,
     space_identity: &str,
@@ -298,34 +292,8 @@ fn overlapping_container(
 }
 
 #[cfg(test)]
-/// 为会话传输测试创建真实容器、已打开服务状态和原始来源文件。
-/// 入参：无。
-/// 返回值：(TempDir, VeilManager, VeilService, PathBuf)：临时根守卫、管理器、手工填充Session的服务、含original字节的源文件；容器已添加同名file。
-/// 异常：准备中的临时文件/数据库/写入/状态访问失败经unwrap panic。
-/// 注意事项：仅测试，Debug开启进程级快速KDF；直接填Session和路径，不走正式登记/生命周期句柄设置。须保留TempDir到任务结束。
-pub(crate) fn stream_import_fixture() -> (tempfile::TempDir, VeilManager, VeilService, PathBuf) {
-    #[cfg(debug_assertions)]
-    veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::TempDir::new().unwrap();
-    let path = root.path().join("container");
-    let manager = VeilManager::new(path.clone());
-    let metadata = manager.init_veil("test", "password").unwrap();
-    let app = VeilService::default();
-
-    app.set_fixture(Session::unlocked(
-        path,
-        metadata,
-        Zeroizing::new("password".into()),
-        None,
-    ));
-    let source = root.path().join("file");
-    std::fs::write(&source, b"original").unwrap();
-    manager.add_file(&source, "password").unwrap();
-    (root, manager, app, source)
-}
+#[path = "../tests/session/test_support.rs"]
+mod test_support;
 
 #[cfg(test)]
-pub(crate) use command::streaming_fixture;
-
-#[cfg(test)]
-use crate::veil_ops::VeilManager;
+pub(crate) use test_support::{stream_import_fixture, streaming_fixture};

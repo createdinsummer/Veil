@@ -1858,7 +1858,6 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "strum",
  "tempfile",
  "veil-core",
  "veil-http",
@@ -1899,7 +1898,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "strum",
  "tempfile",
  "thiserror 2.0.18",
  "veil-core",

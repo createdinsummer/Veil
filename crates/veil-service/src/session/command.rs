@@ -80,29 +80,3 @@ impl VeilService {
         })
     }
 }
-
-#[cfg(test)]
-use crate::config::ResolvedVeil;
-#[cfg(test)]
-/// 建立流式命令测试用的真实临时加密容器与定位句柄。
-/// 入参：无。
-/// 返回值：(TempDir, VeilManager, ContainerHandle)，依次为目录清理守卫、未绑定预期 ID 的管理器、绑定初始化 ID 的句柄。
-/// 异常：准备步骤失败通过 unwrap 引发 panic。
-/// 注意事项：开启进程级快速测试 KDF，须保留 TempDir；本夹具不创建额外来源文件，由具体测试写入。
-pub(crate) fn streaming_fixture() -> (tempfile::TempDir, VeilManager, ContainerHandle) {
-    veil_core::kdf::enable_fast_test_kdf();
-    let root = tempfile::tempdir().unwrap();
-    let directory = root.path().join("container");
-    let manager = VeilManager::new(directory.clone());
-    let metadata = manager.init_veil("test", "password").unwrap();
-    let handle = ContainerHandle {
-        resolved: ResolvedVeil {
-            veil_name: "test".into(),
-            veil_id: metadata.veil_id.clone(),
-            veil_dir: directory,
-            link_path: None,
-            recovered_link: false,
-        },
-    };
-    (root, manager, handle)
-}

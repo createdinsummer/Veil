@@ -41,7 +41,7 @@ use veil_core::{
     version::VersionSnapshot,
 };
 
-pub use crate::transfer::queue::{ConflictBatch, ConflictView};
+pub use crate::transfer::queue::ConflictView;
 use crate::transfer::queue::{ConflictQueue, Waiting};
 /// 导入冲突队列的别名：队列项是 Work（等待用户决定覆盖/跳过的文件）。
 pub(crate) type ImportConflictQueue = ConflictQueue<Work>;
@@ -712,7 +712,7 @@ fn retry_work(mut work: Work, error: VeilError, feedback: &Sender<Work>, shared:
 }
 
 /// 协调扫描、冲突核对、并行加密和主线程分批提交，支持单来源目标映射。
-/// 入参：manager/password 为目标；sources（`Vec<String>`）非空且每项为来源路径；directory 为默认导入根（空为根）；progress_state 为进度与取消；control 为共享冲突控制；mapped_target（`Option<String>`）指定精确前缀，有值时仅允许一个来源。
+/// 入参：manager/password 为目标；sources（`Vec<String>`）非空且每项为来源路径；directory 为默认导入根（空为根）；transfer 提供进度、取消和会话续期检查点；control 为共享冲突控制；mapped_target（`Option<String>`）指定精确前缀，有值时仅允许一个来源。
 /// 返回值：所有线程收敛、无记录失败/取消且至少发现一个文件时返回 Ok(())，最后进入 finalizing。
 /// 异常：输入为空/映射多来源、无可添加文件、设置/锁/执行上下文/处理失败返回 ServiceError；取消与文件失败携带已完成及跳过数；作用域子线程 panic 可向调用者传播。
 /// 注意事项：扫描无界、执行和完成队列有界；提交分批完成，不提供整个导入回滚。父线程的 progress 函数依赖正确 attach；已提交文件在取消/后续失败后保留。
@@ -721,10 +721,11 @@ pub(crate) fn run_mapped(
     password: &str,
     sources: Vec<String>,
     directory: String,
-    progress_state: &progress::Progress,
+    transfer: &mut crate::session::FileTransfer<'_>,
     control: &Arc<ImportConflictQueue>,
     mapped_target: Option<String>,
 ) -> std::result::Result<(), ServiceError> {
+    let progress_state = transfer.progress;
     if mapped_target.is_some() && sources.len() != 1 {
         return Err(ServiceError::InvalidInput("指定目标路径时只支持一个来源"));
     }
@@ -885,6 +886,7 @@ pub(crate) fn run_mapped(
             policy,
             |item: &crate::veil_ops::QueuedImport| item.file_count(),
             |state| {
+                transfer.checkpoint();
                 let mut next = ListenControl::new(commit_count, state.closed);
                 next.max_items = commit_count
                     .saturating_sub(state.pending_weight)
@@ -938,49 +940,5 @@ pub(crate) fn run_mapped(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    /// 验证批量路径查找能分别标识精确命中、缺失路径和被文件节点阻断的子路径。
-    /// 入参：无；由 Rust 测试运行器调用，场景数据在测试体内准备。
-    /// 返回值：无；正常执行至末尾表示本场景通过。
-    /// 异常：测试准备、业务调用或断言中的 panic 会使测试失败，不作为生产错误返回。
-    /// 注意事项：本方法仅验证注释所述场景；涉及的环境和资源按测试体中的方式初始化与清理。
-    fn batch_lookup_covers_exact_missing_and_blocked_paths() {
-        #[cfg(debug_assertions)]
-        veil_core::kdf::enable_fast_test_kdf();
-        let root = tempfile::tempdir().unwrap();
-        let manager = VeilManager::new(root.path().join("container"));
-        manager.init_veil("test", "password").unwrap();
-        let source = root.path().join("source");
-        std::fs::write(&source, b"content").unwrap();
-        manager
-            .add_files(&[AddFileSpec::new(&source, "folder/file")], "password")
-            .unwrap();
-        let db = manager.open_db("password").unwrap();
-        let paths: Vec<_> = [
-            "folder/file",
-            "folder/missing",
-            "folder",
-            "folder/file/child",
-            "absent",
-            "quote'file",
-        ]
-        .iter()
-        .map(|path| path.to_string())
-        .collect();
-        let rows = container::resolve_batch(&db.conn, &paths).unwrap();
-        assert_eq!(rows.len(), paths.len());
-        assert!(rows["folder/file"].2);
-        assert_eq!(
-            rows["folder/file"].1.as_deref(),
-            Some(blake3::hash(b"content").to_hex().as_str())
-        );
-        assert!(!rows["folder/missing"].2);
-        assert_eq!(rows["folder/missing"].0.kind, "directory");
-        assert!(rows["folder"].2);
-        assert!(!rows["folder/file/child"].2);
-        assert_eq!(rows["folder/file/child"].0.kind, "file");
-        assert!(!rows["quote'file"].2);
-    }
-}
+#[path = "tests/import_pipeline/tests.rs"]
+mod tests;
